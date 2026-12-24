@@ -1,0 +1,6 @@
+{
+  "resolve": "python tools/resolve_task.py",
+  "verify": "python -m pytest -q",
+  "verify_timeout_ms": 300000,
+  "pr_draft": true
+}
