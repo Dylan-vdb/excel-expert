@@ -109,6 +109,25 @@ def test_find_no_match(tmp_path):
     assert out == ""
 
 
+def test_find_literal_contains_a1_stringform(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws["AB2"] = "bolt"
+    ws["C1"] = 2.5
+    extra = wb.create_sheet("Extra")
+    extra["A1"] = "BoLt"
+    path = tmp_path / "t.xlsx"
+    wb.save(path)
+
+    out = run_cli("find", str(path), "ol")
+    assert out.splitlines() == ["Data!AB2\tbolt", "Extra!A1\tBoLt"]
+    out = run_cli("find", str(path), "OL")
+    assert out.splitlines() == ["Data!AB2\tbolt", "Extra!A1\tBoLt"]
+    out = run_cli("find", str(path), "2.5")
+    assert out.splitlines() == ["Data!C1\t2.5"]
+
+
 def test_find_skips_chartsheet(tmp_path):
     wb = Workbook()
     ws = wb.active
