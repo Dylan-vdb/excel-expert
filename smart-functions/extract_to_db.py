@@ -166,10 +166,13 @@ def extract_workbook(path, db_path, log=print):
                         "source table instead" % sheet_name)
                     continue
                 rows = [list(r) for r in worksheet.iter_rows(values_only=True)]
-                rows = rows[: _region_end(rows)]
-                if not rows:
+                header_idx = _detect_header_row(rows)
+                if header_idx is None:
+                    header_idx = 0
+                rows = rows[: _region_end(rows, header_idx)]
+                if not rows or header_idx >= len(rows):
                     continue
-                header = rows[0]
+                header = rows[header_idx]
                 width = max((len(r) for r in rows), default=0)
                 header = (list(header) + [None] * width)[:width]
                 cols = [header_slug(h, i) for i, h in enumerate(header)]
@@ -187,7 +190,8 @@ def extract_workbook(path, db_path, log=print):
                 cur.execute('CREATE TABLE "%s" (%s)' % (slug, col_defs))
                 quarantines = []
                 placed = []
-                for r_idx, row in enumerate(rows[1:], start=2):
+                for k, row in enumerate(rows[header_idx + 1:], start=header_idx + 1):
+                    r_idx = k + 1
                     cells = (list(row) + [None] * width)[:width]
                     stored = []
                     for c_idx, value in enumerate(cells):
@@ -220,15 +224,43 @@ def extract_workbook(path, db_path, log=print):
         workbook.close()
 
 
-def _region_end(rows):
+def _region_end(rows, header_idx=0):
     """Contiguous non-empty region after the header row; stop at first blank row."""
-    end = 1
-    for r_idx in range(1, len(rows)):
+    end = header_idx + 1
+    for r_idx in range(header_idx + 1, len(rows)):
         row = rows[r_idx]
         if all(c is None or (isinstance(c, str) and not c.strip()) for c in row):
             break
         end = r_idx + 1
     return end
+
+
+def _detect_header_row(rows, cap_rows=25):
+    """Index of the field header row among the sheet-top rows, or None.
+
+    Mirrors index_scan.detect_header_row (AGENTS.md:97-99 shapes): a row
+    qualifies when it holds >= 2 non-empty cells, >= 2 distinct string cells
+    with unique values, and strings are at least half the non-empty cells.
+    Merged-header blocks (anchor cell alone in its row) and single-cell junk
+    rows above Paste-TB-style raw tabs do not qualify, so the field row below
+    them wins; formula text never counts as a label.
+    """
+    for r_idx, row in enumerate(rows[:cap_rows]):
+        cells = [(c, v) for c, v in enumerate(row)
+                 if v is not None and not (isinstance(v, str) and not v.strip())]
+        if len(cells) < 2:
+            continue
+        strings = [(c, v) for c, v in cells
+                   if isinstance(v, str) and not v.startswith("=")]
+        texts = [str(v) for c, v in strings]
+        if len(strings) < 2:
+            continue
+        if len(set(texts)) != len(texts):
+            continue
+        if len(strings) * 2 < len(cells):
+            continue
+        return r_idx
+    return None
 
 
 def _table_exists(cur, slug):
