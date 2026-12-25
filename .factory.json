@@ -1,0 +1,6 @@
+{
+  "resolve": "python .factory/resolve.py",
+  "verify": "python tests/run_checks.py",
+  "pr_draft": true,
+  "verify_timeout_ms": 900000
+}

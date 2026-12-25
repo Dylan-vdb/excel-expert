@@ -1,3 +1,14 @@
-sent/
-intake/
+# POPIA layers — client-identifiable content lives here, never in git
 state/
+archive/
+.env
+
+# feature-factory run state (operator-owned: .factory.json + .factory/resolve.py stay tracked)
+.factory/*/
+.factory-sandboxes/
+
+# python
+__pycache__/
+*.pyc
+*.sqlite
+
