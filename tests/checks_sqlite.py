@@ -141,6 +141,9 @@ def check_extract_to_db_contract4():
         shifted = [r[0] for r in db_rows(db1904, 'SELECT statement_date FROM income_statement ORDER BY rowid')]
         if plain != shifted:
             problems.append("1904 dates not normalized to same ISO: %r vs %r" % (plain, shifted))
+    # AGENTS.md:96 extract side logs unresolved external links
+    if "unresolved" not in out:
+        problems.append("extract side unresolved external links not logged")
     # macro workbook never extracted
     dbx = scratch_db("checks_sqlite_e4_xlsm.sqlite")
     code3, out3 = run_script([str(SCRIPTS / "extract_to_db.py"),
@@ -174,6 +177,41 @@ def check_extract_to_db_contract4():
                 problems.append("pivot skip not logged with advice: %s" % out4[-300:])
             if "pivotcache1" in [r[0] for r in db_rows(dbp, "SELECT name FROM sqlite_master WHERE type='table'")]:
                 problems.append("pivot sheet extracted")
+        # warn-on-mismatch (AGENTS.md:94-95): a cache sheet whose cached
+        # values disagree with the source table warns; an agreeing copy stays
+        # silent; cache_only flag and source-table advice unchanged
+        stale = tmp / "ZZ-Test-pivotstale.xlsx"
+        import xlsxwriter as _xw
+        wbs = _xw.Workbook(str(stale))
+        d = wbs.add_worksheet("Data")
+        d.write(0, 0, "A"); d.write(1, 0, 1); d.write(2, 0, 2)
+        pc = wbs.add_worksheet("PivotCache1")
+        pc.write(0, 0, "A"); pc.write(1, 0, 9); pc.write(2, 0, 2)
+        wbs.close()
+        dbs = scratch_db("checks_sqlite_e4_stale.sqlite")
+        code5, out5 = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                 str(stale), "--db", str(dbs)])
+        if code5 != 0:
+            problems.append("stale-pivot extract failed: %s" % out5[-300:])
+        else:
+            if "cache_only" not in out5 or "source table" not in out5:
+                problems.append("stale-pivot skip lost advice: %s" % out5[-300:])
+            if "mismatch" not in out5.lower():
+                problems.append("stale pivot cache not warned: %s" % out5[-300:])
+        fresh = tmp / "ZZ-Test-pivotfresh.xlsx"
+        wbf = _xw.Workbook(str(fresh))
+        d2 = wbf.add_worksheet("Data")
+        d2.write(0, 0, "A"); d2.write(1, 0, 1); d2.write(2, 0, 2)
+        pc2 = wbf.add_worksheet("PivotCache1")
+        pc2.write(0, 0, "A"); pc2.write(1, 0, 1); pc2.write(2, 0, 2)
+        wbf.close()
+        dbf = scratch_db("checks_sqlite_e4_fresh.sqlite")
+        code6, out6 = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                  str(fresh), "--db", str(dbf)])
+        if code6 != 0:
+            problems.append("fresh-pivot extract failed: %s" % out6[-300:])
+        elif "mismatch" in out6.lower():
+            problems.append("agreeing cache warned anyway: %s" % out6[-300:])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     # writes only under state/: a db outside state/ is refused before any write
@@ -290,7 +328,7 @@ def check_reconcile_totals_contract9():
     import re
     pattern = re.compile(
         r"^reconcile .+!([A-Z]+\d+) declared=\S+ computed=\S+ delta=\S+ "
-        r"tolerance=\S+ (ok|MISMATCH|declared_not_numeric)$")
+        r"tolerance=\S+ (ok|MISMATCH|declared_not_numeric|declared_uncached_formula)$")
     bad = [ln for ln in lines if not pattern.match(ln)]
     if bad:
         problems.append("reconcile line shape broken: %r" % bad[:3])
@@ -396,6 +434,77 @@ def check_reconcile_totals_contract9():
                     problems.append("label total computed wrong: %r" % line[:2])
     finally:
         shutil.rmtree(tmp2, ignore_errors=True)
+    # regression row (remediation-2): header-not-row-1 sheets reconcile
+    # worksheet-exact -- junk rows above a row-3 header, a labelled Total row
+    # with an agreeing total must reconcile ok with exact provenance, and a
+    # merged-header field row whose column header reads Total must not mint
+    # a declared row from the header itself
+    tmp3 = Path(tempfile.mkdtemp(prefix="ZZ-Test-checks-"))
+    try:
+        import xlsxwriter
+        off = tmp3 / "ZZ-Test-header-offset.xlsx"
+        wb = xlsxwriter.Workbook(str(off))
+        ws = wb.add_worksheet("Ledger")
+        ws.write(0, 0, "bank dump")
+        ws.write(1, 0, "downloaded")
+        ws.write(2, 0, "Account"); ws.write(2, 1, "Amount")
+        ws.write(3, 0, "ZZ-1"); ws.write(3, 1, 10)
+        ws.write(4, 0, "ZZ-2"); ws.write(4, 1, 20)
+        ws.write(5, 0, "ZZ-3"); ws.write(5, 1, 30)
+        ws.write(6, 0, "Total"); ws.write(6, 1, 60)
+        wb.close()
+        dbo = scratch_db("checks_sqlite_r9_off.sqlite")
+        code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                str(off), "--db", str(dbo)])
+        if code != 0:
+            problems.append("header-offset extract failed: %s" % out[-300:])
+        else:
+            code, out = run_script([str(SCRIPTS / "reconcile_totals.py"),
+                                    str(dbo), str(off)])
+            if code != 0:
+                problems.append("header-offset reconcile exit %d: %s"
+                                % (code, out[-300:]))
+            else:
+                line = [ln for ln in out.splitlines()
+                        if ln.startswith("reconcile Ledger!")]
+                if not line or " ok" not in line[0]:
+                    problems.append("header-offset total not ok: %r" % line[:3])
+                if line and "Ledger!B7 declared=60.0 computed=60.0" not in line[0]:
+                    problems.append("header-offset provenance/value wrong: %r"
+                                    % line[:2])
+        mrg = tmp3 / "ZZ-Test-merged-total-header.xlsx"
+        wb2 = xlsxwriter.Workbook(str(mrg))
+        ws2 = wb2.add_worksheet("Data")
+        ws2.merge_range(0, 0, 0, 3, "Merged Header Block")
+        ws2.write(1, 0, "Name"); ws2.write(1, 1, "Qty")
+        ws2.write(1, 2, "Price"); ws2.write(1, 3, "Total")
+        ws2.write(2, 0, "a"); ws2.write(2, 1, 2)
+        ws2.write(3, 0, "b"); ws2.write(3, 1, 3)
+        ws2.write(4, 0, "Total"); ws2.write(4, 1, 5)
+        wb2.close()
+        dbm = scratch_db("checks_sqlite_r9_mrg.sqlite")
+        code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                str(mrg), "--db", str(dbm)])
+        if code != 0:
+            problems.append("merged-header extract failed: %s" % out[-300:])
+        else:
+            code, out = run_script([str(SCRIPTS / "reconcile_totals.py"),
+                                    str(dbm), str(mrg)])
+            if code != 0:
+                problems.append("merged-header reconcile exit %d: %s"
+                                % (code, out[-300:]))
+            else:
+                lines = [ln for ln in out.splitlines()
+                         if ln.startswith("reconcile Data!")]
+                ok_lines = [ln for ln in lines if " ok" in ln]
+                if not ok_lines or "Data!B5 declared=5.0 computed=5.0" not in ok_lines[0]:
+                    problems.append("merged-header total wrong: %r" % lines[:4])
+                if any("!D2 " in ln or "!B2 " in ln for ln in lines):
+                    problems.append("header row minted a declared row: %r" % lines[:4])
+                if any("MISMATCH" in ln for ln in lines):
+                    problems.append("merged-header false MISMATCH: %r" % lines[:4])
+    finally:
+        shutil.rmtree(tmp3, ignore_errors=True)
     detail = "\n".join(problems) if problems else ""
     row("reconcile_totals", "check_reconcile_totals_contract9",
         "PASS" if not problems else "FAIL", detail)

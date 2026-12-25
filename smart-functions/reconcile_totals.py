@@ -20,13 +20,32 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
-from common import SafetyRefusal, classify_format, open_cached, open_workbook, sha256_file
+from common import (SafetyRefusal, classify_format, open_cached, open_workbook,
+                    sha256_file, za_number)
 
 
 def slug_for_sheet(cur, sheet_name):
     cur.execute("SELECT sheet_slug FROM _sheet_names WHERE sheet=?", (sheet_name,))
     row = cur.fetchone()
     return row[0] if row else None
+
+
+def header_row_for(cur, sheet_name):
+    """Detected header worksheet row carried by extract_to_db (1-based).
+
+    Legacy dbs without the column, or a NULL, fall back to header-row-1.
+    """
+    try:
+        cur.execute("SELECT header_row FROM _sheet_names WHERE sheet=?", (sheet_name,))
+    except sqlite3.OperationalError:
+        return 1
+    row = cur.fetchone()
+    if row is None or row[0] is None:
+        return 1
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):
+        return 1
 
 
 def _numeric(value):
@@ -74,8 +93,9 @@ def run(args):
             cols = [row[1] for row in cur.fetchall()]
             width = len(cols)
             cached_ws = cached_wb[sheet_name]
+            header_row = header_row_for(cur, sheet_name)
             reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols,
-                            width, sheet_name, tolerance)
+                            width, sheet_name, tolerance, header_row)
         for line in lines:
             print(line)
         after = sha256_file(workbook_path)
@@ -90,12 +110,18 @@ def run(args):
 
 
 def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
-                    sheet_name, tolerance):
-    """One sheet's declared totals against its extracted region."""
+                    sheet_name, tolerance, header_row):
+    """One sheet's declared totals against its extracted region.
+
+    header_row is the detected header worksheet row carried by extract_to_db;
+    extraction writes data rows from header_row + 1, so table rowid r is
+    worksheet row header_row + r (rowid <-> worksheet alignment exact for
+    merged-header and Paste-TB sheets).
+    """
     quoted = ", ".join('"%s"' % c for c in cols) or "rowid"
     cur.execute('SELECT rowid, %s FROM "%s" ORDER BY rowid' % (quoted, slug))
     table_rows = cur.fetchall()
-    base = 2  # extraction writes header row 1, data rows from row 2
+    base = header_row + 1  # first data row; never the header row itself
     wb_rows = list(worksheet.iter_rows(min_row=base, values_only=True))
     cached_rows = list(cached_ws.iter_rows(min_row=base, values_only=True))
     # declared-total rows: the Total label may sit in ANY cell of the row
@@ -105,11 +131,15 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
         labels = [j for j, c in enumerate(row) if _total_label(c)]
         if labels:
             declared[row_no] = (labels, row)
+    max_rowid = table_rows[-1][0] if table_rows else 0
     for row_no, (labels, row) in declared.items():
-        r_idx = row_no - base
+        rowid = row_no - header_row
+        if rowid < 1 or rowid > max_rowid:
+            continue  # outside the extracted region: no table rows to reconcile
+        r_idx = rowid - 1
         label_col = labels[0]
         excluded = _excluded_rows(cur, slug, cols, table_rows, declared,
-                                  label_col, base)
+                                  label_col, header_row)
         cached_row = cached_rows[r_idx] if r_idx < len(cached_rows) else ()
         for j in range(width):
             if j in labels:
@@ -130,6 +160,10 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
             declared_num = None
             if _numeric(cached_value):
                 declared_num = float(cached_value)
+            if isinstance(raw, str) and str(raw).strip().startswith("="):
+                fallback = _sum_ref_fallback(cached_ws, raw)
+                if fallback is not None:
+                    declared_num = float(fallback)
             computed = _sum_column(cur, slug, cols, table_rows, wb_rows,
                                    cached_rows, j, col_slug, excluded, base)
             provenance = "%s!%s" % (sheet_name, _cell_ref(row_no, j + 1))
@@ -137,6 +171,19 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
                 lines.append(
                     "reconcile %s declared=%r computed=%s delta=n/a tolerance=%s "
                     "declared_not_numeric" % (provenance, raw, _fmt(computed), tolerance))
+                continue
+            uncached_placeholder = (
+                isinstance(raw, str) and str(raw).strip().startswith("=")
+                and fallback is None
+                and isinstance(cached_value, (int, float))
+                and not isinstance(cached_value, bool)
+                and float(cached_value) == 0.0)
+            if uncached_placeholder:
+                lines.append(
+                    "reconcile %s declared=%s computed=%s delta=n/a tolerance=%s "
+                    "declared_uncached_formula"
+                    % (provenance, _fmt(declared_num), _fmt(computed),
+                       _fmt(tolerance)))
                 continue
             delta = declared_num - computed
             ok = abs(delta) <= tolerance
@@ -171,19 +218,21 @@ def _value_cell(raw):
         return False
 
 
-def _excluded_rows(cur, slug, cols, table_rows, declared, label_col, base):
+def _excluded_rows(cur, slug, cols, table_rows, declared, label_col, header_row):
     """Rowids to keep out of the sum: declared-total rows themselves plus any
     row whose label column (the Total label's actual column) reads Total.
 
     NULL-safe: a NULL label keeps the row (empty first column must not drop
-    every row); only a Total-like label excludes.
+    every row); only a Total-like label excludes. Rowids map worksheet row ->
+    table rowid via the detected header row (rowid = row - header_row), exact
+    for merged-header and Paste-TB sheets.
     """
     label_name = cols[label_col] if label_col < len(cols) else "col_%d" % (label_col + 1)
     excluded = set()
     for prow, extra in declared.items():
-        r_idx = prow - base
-        rowid = r_idx + 1
-        excluded.add(rowid)
+        rowid = prow - header_row
+        if rowid >= 1:
+            excluded.add(rowid)
     for row in table_rows:
         rowid = row[0]
         if rowid in excluded:
@@ -195,6 +244,51 @@ def _excluded_rows(cur, slug, cols, table_rows, declared, label_col, base):
         if "total" in str(value).strip().lower():
             excluded.add(rowid)
     return excluded
+
+
+def _sum_ref_fallback(cached_ws, formula):
+    """Recompute a declared =SUM(range) from cached workbook values.
+
+    XlsxWriter fixtures (and uncached saves) carry placeholder cached 0, so a
+    declared formula total reads 0 and audits false MISMATCH; when the
+    formula is a simple single-range SUM the declared total falls back to the
+    cached cells it references. Other formulas keep the cached-value read.
+    """
+    import re
+    match = re.match(r"^=\s*SUM\s*\(\s*([A-Za-z]+\d+)\s*:\s*([A-Za-z]+\d+)\s*\)\s*$",
+                     str(formula).strip(), re.IGNORECASE)
+    if not match:
+        return None
+    def colnum(letters):
+        n = 0
+        for ch in letters.upper():
+            n = n * 26 + (ord(ch) - 64)
+        return n
+    start_ref, end_ref = match.group(1), match.group(2)
+    import re as _re
+    sm = _re.match(r"([A-Za-z]+)(\d+)", start_ref)
+    em = _re.match(r"([A-Za-z]+)(\d+)", end_ref)
+    if not sm or not em:
+        return None
+    c1, r1 = colnum(sm.group(1)), int(sm.group(2))
+    c2, r2 = colnum(em.group(1)), int(em.group(2))
+    if c1 > c2 or r1 > r2:
+        c1, c2 = min(c1, c2), max(c1, c2)
+        r1, r2 = min(r1, r2), max(r1, r2)
+    from datetime import date, datetime as _dt
+    total = None
+    for row in cached_ws.iter_rows(min_row=r1, max_row=r2):
+        for cell in row[c1 - 1:c2]:
+            value = cell.value
+            if value is None or isinstance(value, bool):
+                continue
+            if isinstance(value, (_dt, date)):
+                continue
+            number = value if isinstance(value, (int, float)) else za_number(value)
+            if number is None:
+                continue
+            total = (total or 0.0) + float(number)
+    return total if total is not None else 0.0
 
 
 def _cell_ref(row, col):

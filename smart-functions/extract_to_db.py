@@ -27,11 +27,13 @@ from common import (
     cell_ref,
     cell_iso,
     classify_format,
+    open_cached,
     open_workbook,
     sha256_file,
     za_date,
     za_number,
 )
+from index_scan import external_links, formula_external_refs, unresolved_external
 
 SCRIPT_VERSION = "1.0.0"
 EXTRACTED_AT_FORMAT = "%Y-%m-%dT%H:%M:%S"
@@ -56,11 +58,7 @@ def header_slug(text, index):
     return slug or "col_%d" % (index + 1)
 
 
-def _is_pivot_cache_sheet(worksheet):
-    """Pivot/cache sheets: name heuristic plus any pivot table part."""
-    name = (worksheet.title or "").lower()
-    if "pivot" in name or "cache" in name:
-        return True
+def _safe_pivots(worksheet):
     pivots = []
     try:
         pivots = list(worksheet.pivot_tables or [])
@@ -71,7 +69,88 @@ def _is_pivot_cache_sheet(worksheet):
             pivots = list(worksheet._pivots or [])
         except Exception:
             pivots = []
-    return bool(pivots)
+    return pivots
+
+
+def _pivot_cache_defs(path):
+    """cacheId -> (source sheet, ref) from the workbook's cache parts."""
+    import zipfile
+    from xml.etree import ElementTree as _ET
+    defs = {}
+    try:
+        with zipfile.ZipFile(str(path)) as zf:
+            for name in zf.namelist():
+                if not (name.startswith("xl/pivotCache/pivotCacheDefinition")
+                        and name.endswith(".xml")):
+                    continue
+                try:
+                    root = _ET.fromstring(zf.read(name))
+                except Exception:
+                    continue
+                cache_id = root.get("cacheId")
+                src = None
+                for el in root.iter():
+                    if el.tag.endswith("worksheetSource"):
+                        src = (el.get("sheet"), el.get("ref"))
+                        break
+                if cache_id is not None:
+                    defs[str(cache_id)] = src
+    except Exception:
+        return {}
+    return defs
+
+
+def _pivot_source_sheet(workbook, worksheet, pivot_defs):
+    """The source table a pivot/cache sheet extracts: its pivot part's cache
+    source when present, else the workbook's single non-pivot sheet."""
+    for pt in _safe_pivots(worksheet):
+        cache_id = getattr(pt, "cacheId", None)
+        src = pivot_defs.get(str(cache_id)) if cache_id is not None else None
+        if src and src[0]:
+            try:
+                return workbook[src[0]]
+            except Exception:
+                pass
+    candidates = [ws for ws in workbook.worksheets
+                  if ws.title != worksheet.title
+                  and not _is_pivot_cache_sheet(ws)]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _cached_grid(ws):
+    """{(row, col): float} numeric cached cells, 1-based."""
+    grid = {}
+    for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+        for c_idx, value in enumerate(row, start=1):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                grid[(r_idx, c_idx)] = float(value)
+    return grid
+
+
+def _pivot_cache_disagrees(cached_wb, worksheet, source_ws):
+    """True when the cache sheet's cached numerics disagree cell-wise with the
+    source table's cached numerics at shared cells (AGENTS.md:94-95)."""
+    try:
+        cache_ws = cached_wb[worksheet.title]
+        src_ws = cached_wb[source_ws.title]
+    except Exception:
+        return False
+    cache_grid = _cached_grid(cache_ws)
+    src_grid = _cached_grid(src_ws)
+    common = sorted(set(cache_grid) & set(src_grid))
+    if not common:
+        return False
+    return any(cache_grid[key] != src_grid[key] for key in common)
+
+
+def _is_pivot_cache_sheet(worksheet):
+    """Pivot/cache sheets: name heuristic plus any pivot table part."""
+    name = (worksheet.title or "").lower()
+    if "pivot" in name or "cache" in name:
+        return True
+    return bool(_safe_pivots(worksheet))
 
 
 def coerce_cell(value):
@@ -143,6 +222,12 @@ def extract_workbook(path, db_path, log=print):
             "csv workbooks open through open_csv; not extracted: %s" % path)
     workbook = open_workbook(path)
     try:
+        pivot_defs = _pivot_cache_defs(path)
+        unresolved = unresolved_external(external_links(path),
+                                         formula_external_refs(workbook),
+                                         path.parent)
+        for target in unresolved:
+            log("unresolved external link: %s" % target)
         digest = sha256_file(path)
         extracted_at = time.strftime(EXTRACTED_AT_FORMAT)
         conn = sqlite3.connect(str(db_path))
@@ -156,7 +241,8 @@ def extract_workbook(path, db_path, log=print):
                             % ",".join("?" for _ in own), own)
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS _sheet_names ("
-                " sheet_slug TEXT PRIMARY KEY, sheet TEXT)")
+                " sheet_slug TEXT PRIMARY KEY, sheet TEXT, header_row INTEGER)")
+            _ensure_header_column(cur)
             slugs = {}
             total_q = 0
             for worksheet in workbook.worksheets:
@@ -164,6 +250,18 @@ def extract_workbook(path, db_path, log=print):
                 if _is_pivot_cache_sheet(worksheet):
                     log("sheet %r skipped: pivot/cache (cache_only); extract the "
                         "source table instead" % sheet_name)
+                    source = _pivot_source_sheet(workbook, worksheet, pivot_defs)
+                    if source is not None:
+                        cached = open_cached(path)
+                        try:
+                            disagree = _pivot_cache_disagrees(cached, worksheet,
+                                                              source)
+                        finally:
+                            cached.close()
+                        if disagree:
+                            log("warn: pivot/cache sheet %r stale (cache "
+                                "mismatch vs source table %r); refresh before use"
+                                % (sheet_name, source.title))
                     continue
                 rows = [list(r) for r in worksheet.iter_rows(values_only=True)]
                 header_idx = _detect_header_row(rows)
@@ -184,7 +282,8 @@ def extract_workbook(path, db_path, log=print):
                     n += 1
                 slugs[sheet_name] = slug
                 cur.execute("INSERT OR REPLACE INTO _sheet_names "
-                            "(sheet_slug, sheet) VALUES (?,?)", (slug, sheet_name))
+                            "(sheet_slug, sheet, header_row) VALUES (?,?,?)",
+                            (slug, sheet_name, header_idx + 1))
                 col_defs = ", ".join('"%s"' % c for c in cols)
                 cur.execute('DROP TABLE IF EXISTS "%s"' % slug)
                 cur.execute('CREATE TABLE "%s" (%s)' % (slug, col_defs))
@@ -263,6 +362,14 @@ def _detect_header_row(rows, cap_rows=25):
     return None
 
 
+def _ensure_header_column(cur):
+    """Legacy dbs: add the header_row column to _sheet_names if missing."""
+    try:
+        cur.execute("ALTER TABLE _sheet_names ADD COLUMN header_row INTEGER")
+    except sqlite3.OperationalError:
+        pass
+
+
 def _table_exists(cur, slug):
     cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (slug,))
     return cur.fetchone() is not None
@@ -286,7 +393,7 @@ def run(args):
         " sheet TEXT, cell TEXT, raw TEXT, reason TEXT)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS _sheet_names ("
-        " sheet_slug TEXT PRIMARY KEY, sheet TEXT)")
+        " sheet_slug TEXT PRIMARY KEY, sheet TEXT, header_row INTEGER)")
     conn.commit()
     conn.close()
     total_sheets = 0
