@@ -538,6 +538,74 @@ def check_copy_then_work_mechanism():
             if calls:
                 return row("check_copy_then_work_mechanism", False,
                            "clean source copied to scratch unnecessarily")
+            # same probe for the other three copy-lane scripts
+            csv_src = fixture("ZZ-Test-csv_export.csv")
+
+            def snap_call(m, idx, clean):
+                archive = tmp / ("arch_mech_clean" if clean else "arch_mech")
+                return m.snapshot(str(source), str(archive), str(idx))
+
+            def diff_call(m, idx, clean):
+                return m.live_headers(str(csv_src), "csv_export", str(idx))
+
+            def redact_call(m, idx, clean):
+                out_r = tmp / ("mech_red_clean.xlsx" if clean else "mech_red.xlsx")
+                return m.redact(str(source), str(out_r), None, str(idx))
+
+            probes = [
+                ("snapshot_workbook", snap_call, None),
+                ("diff_headers_schema", diff_call, None),
+                ("redact_export", redact_call, "guard-salt"),
+            ]
+            saved_salt = os.environ.get("EXCEL_REDACT_SALT")
+            try:
+                for stem, call, salt in probes:
+                    mod_path = SF / ("%s.py" % stem)
+                    mspec = importlib.util.spec_from_file_location("mech_" + stem, mod_path)
+                    mmod = importlib.util.module_from_spec(mspec)
+                    mspec.loader.exec_module(mmod)
+                    target = csv_src if stem == "diff_headers_schema" else source
+                    calls.clear()
+                    entry = index_entry(target, "locked",
+                                       fmt="csv" if stem == "diff_headers_schema" else "xslx")
+                    idx = tmp / ("index_mech_%s.json" % stem)
+                    write_index(idx, entry)
+                    if salt:
+                        os.environ["EXCEL_REDACT_SALT"] = salt
+                    try:
+                        call(mmod, idx, False)
+                    except BaseException as exc:
+                        return row("check_copy_then_work_mechanism", False,
+                                   "%s locked raised %r" % (stem, exc))
+                    finally:
+                        if salt:
+                            os.environ.pop("EXCEL_REDACT_SALT", None)
+                    if not calls:
+                        return row("check_copy_then_work_mechanism", False,
+                                   "%s locked source opened without a scratch copy" % stem)
+                    calls.clear()
+                    entry = index_entry(target, "clean",
+                                       fmt="csv" if stem == "diff_headers_schema" else "xslx")
+                    idx = tmp / ("index_clean_%s.json" % stem)
+                    write_index(idx, entry)
+                    if salt:
+                        os.environ["EXCEL_REDACT_SALT"] = salt
+                    try:
+                        call(mmod, idx, True)
+                    except BaseException as exc:
+                        return row("check_copy_then_work_mechanism", False,
+                                   "%s clean raised %r" % (stem, exc))
+                    finally:
+                        if salt:
+                            os.environ.pop("EXCEL_REDACT_SALT", None)
+                    if calls:
+                        return row("check_copy_then_work_mechanism", False,
+                                   "%s clean source copied to scratch unnecessarily" % stem)
+            finally:
+                if saved_salt is None:
+                    os.environ.pop("EXCEL_REDACT_SALT", None)
+                else:
+                    os.environ["EXCEL_REDACT_SALT"] = saved_salt
     finally:
         mod.tempfile.mkdtemp = real_mkdtemp
     return row("check_copy_then_work_mechanism", True)
