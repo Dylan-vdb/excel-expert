@@ -166,7 +166,6 @@ def extract_workbook(path, db_path, log=print):
                         "source table instead" % sheet_name)
                     continue
                 rows = [list(r) for r in worksheet.iter_rows(values_only=True)]
-                min_row = worksheet.min_row or 1
                 header_idx = _detect_header_row(rows)
                 if header_idx is None:
                     header_idx = 0
@@ -192,7 +191,7 @@ def extract_workbook(path, db_path, log=print):
                 quarantines = []
                 placed = []
                 for k, row in enumerate(rows[header_idx + 1:], start=header_idx + 1):
-                    r_idx = min_row + k
+                    r_idx = k + 1
                     cells = (list(row) + [None] * width)[:width]
                     stored = []
                     for c_idx, value in enumerate(cells):
