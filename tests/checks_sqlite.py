@@ -339,6 +339,63 @@ def check_reconcile_totals_contract9():
                     problems.append("declared value wrong: %r" % line[:2])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    # regression rows (retry): formula detail cells reconcile through their
+    # cached workbook values aligned to the extracted region, never a bare
+    # CAST of the verbatim formula text; a Total label outside the first
+    # column still reconciles its total
+    tmp2 = Path(tempfile.mkdtemp(prefix="ZZ-Test-checks-"))
+    try:
+        import xlsxwriter
+        frm = tmp2 / "ZZ-Test-formula-detail.xlsx"
+        wb = xlsxwriter.Workbook(str(frm))
+        ws = wb.add_worksheet("Items")
+        ws.write(0, 0, "Item"); ws.write(0, 1, "Amount")
+        ws.write(1, 0, "a"); ws.write_formula(1, 1, "=1+9", None, 10)
+        ws.write(2, 0, "b"); ws.write_formula(2, 1, "=2+18", None, 20)
+        ws.write(3, 0, "Total"); ws.write(3, 1, 30)
+        wb.close()
+        dbf = scratch_db("checks_sqlite_r9_frm.sqlite")
+        code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                str(frm), "--db", str(dbf)])
+        if code != 0:
+            problems.append("formula extract failed: %s" % out[-300:])
+        else:
+            code, out = run_script([str(SCRIPTS / "reconcile_totals.py"),
+                                    str(dbf), str(frm)])
+            if code != 0:
+                problems.append("formula reconcile exit %d: %s" % (code, out[-300:]))
+            else:
+                line = [ln for ln in out.splitlines() if ln.startswith("reconcile Items!")]
+                if not line or " ok" not in line[0]:
+                    problems.append("formula-detail total not ok (CAST of formula text?): %r" % line[:3])
+                if line and "computed=30" not in line[0]:
+                    problems.append("formula-detail computed wrong: %r" % line[:2])
+        lbl = tmp2 / "ZZ-Test-label-outside.xlsx"
+        wb2 = xlsxwriter.Workbook(str(lbl))
+        ws2 = wb2.add_worksheet("Ledger")
+        ws2.write(0, 0, "Code"); ws2.write(0, 1, "Label"); ws2.write(0, 2, "Amount")
+        ws2.write(1, 0, "K-1"); ws2.write(1, 1, "Revenue"); ws2.write(1, 2, 100)
+        ws2.write(2, 0, "K-2"); ws2.write(2, 1, "Expenses"); ws2.write(2, 2, 40)
+        ws2.write(3, 0, "ZZ-T"); ws2.write(3, 1, "Total"); ws2.write(3, 2, 140)
+        wb2.close()
+        dbl2 = scratch_db("checks_sqlite_r9_lbl.sqlite")
+        code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                str(lbl), "--db", str(dbl2)])
+        if code != 0:
+            problems.append("label extract failed: %s" % out[-300:])
+        else:
+            code, out = run_script([str(SCRIPTS / "reconcile_totals.py"),
+                                    str(dbl2), str(lbl)])
+            if code != 0:
+                problems.append("label reconcile exit %d: %s" % (code, out[-300:]))
+            else:
+                line = [ln for ln in out.splitlines() if ln.startswith("reconcile Ledger!")]
+                if not line or " ok" not in line[0]:
+                    problems.append("label-outside-first-column total missing: %r" % line[:3])
+                if line and "computed=140" not in line[0]:
+                    problems.append("label total computed wrong: %r" % line[:2])
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
     detail = "\n".join(problems) if problems else ""
     row("reconcile_totals", "check_reconcile_totals_contract9",
         "PASS" if not problems else "FAIL", detail)

@@ -148,6 +148,12 @@ def extract_workbook(path, db_path, log=print):
         conn = sqlite3.connect(str(db_path))
         try:
             cur = conn.cursor()
+            # re-extract wipes only this workbook's own sheets' quarantines;
+            # other workbooks' rows in a reused db survive
+            own = [ws.title for ws in workbook.worksheets]
+            if own:
+                cur.execute("DELETE FROM quarantine WHERE sheet IN (%s)"
+                            % ",".join("?" for _ in own), own)
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS _sheet_names ("
                 " sheet_slug TEXT PRIMARY KEY, sheet TEXT)")
@@ -249,7 +255,6 @@ def run(args):
     conn.execute(
         "CREATE TABLE IF NOT EXISTS _sheet_names ("
         " sheet_slug TEXT PRIMARY KEY, sheet TEXT)")
-    conn.execute("DELETE FROM quarantine")
     conn.commit()
     conn.close()
     total_sheets = 0
