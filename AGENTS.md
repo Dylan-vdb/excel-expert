@@ -73,15 +73,17 @@ for the owner.
 
 - Layout: `README.md` · `absorbed-sheets.json` (index — tracked, metadata
   only) · `config/` · `templates/` · `smart-functions/` (+ `manifest.json`
-  pack seam, `packs/`) · `tests/` · `state/` (ignored) · `archive/` (ignored).
+  pack seam, `packs/`) · `xl.py` (the CLI) · `tasks/` (factory task queue) ·
+  `tools/resolve_task.py` (resolver) · `tests/` · `state/` (ignored) ·
+  `archive/` (ignored). Origin: github.com/Dylan-vdb/excel-expert (public).
 - Branches `agent/<slug>`; PRs target `main`; PR body = what changed +
   verification evidence (real output). No force-push or history rewrite on
   `main`.
 - **Verify, then claim:** `python tests/run_checks.py` green before any PR;
   the PM re-runs it for real at review. Plus `git diff --check`.
-- feature-factory: `.factory.json` and `.factory/resolve.py` are
+- feature-factory: `.factory.json`, `tools/resolve_task.py` and `tasks/` are
   operator-owned privileged paths — a run never modifies them. Run state
-  (`.factory/*/`, `.factory-sandboxes/`) stays gitignored.
+  (`.factory/`, `.factory-sandboxes/`) stays gitignored.
 - Protected writes elsewhere on the node (Dylan's explicit approval only):
   any profile's `SOUL.md`, node `data/config.yaml`, `data/.env`.
 
