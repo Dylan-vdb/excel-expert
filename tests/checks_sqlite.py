@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""checks_sqlite — sqlite-lane checks for the excel smart-tool directory.
+
+Rows (S9 slice 3 / sqlite-lane acceptance AC1): check_extract_to_db_contract4,
+check_validate_core_contract5, check_reconcile_totals_contract9. Standalone:
+exit 0 green; the merged gate invokes this file with python tests/checks_sqlite.py
+once the lane is merged.
+
+Fixtures are synthetic ZZ-Test only; scratch workbooks created here carry the
+ZZ-Test prefix and live outside the repo. No client-identifiable content.
+"""
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "state" / "fixtures"
+SCRIPTS = ROOT / "smart-functions"
+EXPECTED = [
+    "ZZ-Test-mgmt_accounts.xlsx",
+    "ZZ-Test-mgmt_accounts_1904.xlsx",
+    "ZZ-Test-price_list.xlsm",
+    "ZZ-Test-csv_export.csv",
+]
+
+ROWS = []
+
+
+def row(script, check, result, detail=""):
+    ROWS.append((script, check, result))
+    print("%s -> %s -> %s" % (script, check, result))
+    if detail:
+        for line in detail.strip().splitlines():
+            print("    " + line)
+
+
+def run_script(argv, cwd=ROOT):
+    proc = subprocess.run([sys.executable] + argv, cwd=str(cwd),
+                          capture_output=True, text=True)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def ensure_fixtures():
+    if all((FIXTURES / name).is_file() for name in EXPECTED):
+        return
+    code, out = run_script([str(ROOT / "tests" / "make_fixtures.py")])
+    if code != 0:
+        raise AssertionError("fixtures generation failed: %s" % out[-500:])
+
+
+def sha_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def db_rows(db_path, sql, params=()):
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def table_columns(db_path, table):
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        cur.execute('PRAGMA table_info("%s")' % table)
+        return [row[1] for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def scratch_db(name):
+    path = ROOT / "state" / name
+    if path.exists():
+        path.unlink()
+    return path
+
+
+# --------------------------------------------------------------------------
+# contract 4
+# --------------------------------------------------------------------------
+
+def check_extract_to_db_contract4():
+    workbook = FIXTURES / "ZZ-Test-mgmt_accounts.xlsx"
+    before = sha_of(workbook)
+    db = scratch_db("checks_sqlite_e4.sqlite")
+    code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                            str(workbook), "--db", str(db)])
+    if code != 0:
+        row("extract_to_db", "check_extract_to_db_contract4", "FAIL", out[-800:])
+        return False
+    problems = []
+    # slug tables exist
+    tables = {r[0] for r in db_rows(db, "SELECT name FROM sqlite_master WHERE type='table'")}
+    for slug in ("income_statement", "tb", "mapping"):
+        if slug not in tables:
+            problems.append("missing slug table %s" % slug)
+    # _extracts columns locked: workbook sha256, extracted_at, script version
+    cols = table_columns(db, "_extracts")
+    for needed in ("sha256", "extracted_at", "script_version"):
+        if needed not in cols:
+            problems.append("_extracts missing column %s (have %s)" % (needed, cols))
+    rows_meta = db_rows(db, "SELECT sha256, script_version FROM _extracts")
+    if not rows_meta:
+        problems.append("_extracts empty")
+    else:
+        digest = sha_of(workbook)
+        if digest not in [r[0] for r in rows_meta]:
+            problems.append("_extracts sha256 does not match workbook")
+        if not rows_meta[0][1]:
+            problems.append("_extracts script_version empty")
+    # quarantine: the ambiguous 01/02/2026 lands quarantined, never guessed
+    q = db_rows(db, "SELECT sheet, cell, raw, reason FROM quarantine")
+    amb = [r for r in q if r[1] == "B5" and "01/02/2026" in (r[2] or "")]
+    if len(amb) != 1 or amb[0][3] != "ambiguous_date":
+        problems.append("ambiguous 01/02/2026 not quarantined exactly once: %r" % (q,))
+    if any("2026-02-01" == r[0] for r in db_rows(db, 'SELECT "date" FROM tb WHERE "date" IS NOT NULL')):
+        problems.append("ambiguous date guessed into the table")
+    # dates ISO 1904-corrected: same ISO dates from the 1904 workbook
+    db1904 = scratch_db("checks_sqlite_e4_1904.sqlite")
+    code2, out2 = run_script([str(SCRIPTS / "extract_to_db.py"),
+                              str(FIXTURES / "ZZ-Test-mgmt_accounts_1904.xlsx"),
+                              "--db", str(db1904)])
+    if code2 != 0:
+        problems.append("1904 extract failed: %s" % out2[-300:])
+    else:
+        plain = [r[0] for r in db_rows(db, 'SELECT statement_date FROM income_statement ORDER BY rowid')]
+        shifted = [r[0] for r in db_rows(db1904, 'SELECT statement_date FROM income_statement ORDER BY rowid')]
+        if plain != shifted:
+            problems.append("1904 dates not normalized to same ISO: %r vs %r" % (plain, shifted))
+    # macro workbook never extracted
+    dbx = scratch_db("checks_sqlite_e4_xlsm.sqlite")
+    code3, out3 = run_script([str(SCRIPTS / "extract_to_db.py"),
+                              str(FIXTURES / "ZZ-Test-price_list.xlsm"), "--db", str(dbx)])
+    if code3 != 0:
+        problems.append("xlsm run should skip, got exit %d: %s" % (code3, out3[-300:]))
+    else:
+        if "cache_only" in out3 or "price_list" in [r[0] for r in db_rows(dbx, "SELECT name FROM sqlite_master WHERE type='table'")]:
+            problems.append("xlsm extracted despite metadata-only inventory")
+        if "metadata-only" not in out3:
+            problems.append("xlsm skip not logged")
+    # pivot/cache sheet skipped with source-table advice
+    tmp = Path(tempfile.mkdtemp(prefix="ZZ-Test-checks-"))
+    try:
+        pivot = tmp / "ZZ-Test-pivotcheck.xlsx"
+        import xlsxwriter
+        wb = xlsxwriter.Workbook(str(pivot))
+        ws = wb.add_worksheet("Data")
+        ws.write(0, 0, "A")
+        ws.write(1, 0, 1)
+        pc = wb.add_worksheet("PivotCache1")
+        pc.write(0, 0, "pivot")
+        wb.close()
+        dbp = scratch_db("checks_sqlite_e4_pivot.sqlite")
+        code4, out4 = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                  str(pivot), "--db", str(dbp)])
+        if code4 != 0:
+            problems.append("pivot run failed: %s" % out4[-300:])
+        else:
+            if "cache_only" not in out4 or "source table" not in out4:
+                problems.append("pivot skip not logged with advice: %s" % out4[-300:])
+            if "pivotcache1" in [r[0] for r in db_rows(dbp, "SELECT name FROM sqlite_master WHERE type='table'")]:
+                problems.append("pivot sheet extracted")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # writes only under state/: a db outside state/ is refused before any write
+    outside = Path(tempfile.mkdtemp(prefix="ZZ-Test-checks-")) / "outside.sqlite"
+    code5, out5 = run_script([str(SCRIPTS / "extract_to_db.py"),
+                              str(workbook), "--db", str(outside)])
+    if code5 == 0 or outside.exists():
+        problems.append("extract outside state/ not refused")
+    shutil.rmtree(outside.parent, ignore_errors=True)
+    # writes only under state/: source untouched, db under state/
+    after = sha_of(workbook)
+    if before != after:
+        problems.append("source workbook changed by extraction")
+    if not str(db).replace("\\", "/").startswith(str(ROOT).replace("\\", "/") + "/state/"):
+        problems.append("db outside state/")
+    detail = "\n".join(problems) if problems else ""
+    row("extract_to_db", "check_extract_to_db_contract4",
+        "PASS" if not problems else "FAIL", detail)
+    return not problems
+
+
+# --------------------------------------------------------------------------
+# contract 5
+# --------------------------------------------------------------------------
+
+def check_validate_core_contract5():
+    workbook = FIXTURES / "ZZ-Test-mgmt_accounts.xlsx"
+    db = scratch_db("checks_sqlite_v5.sqlite")
+    code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                            str(workbook), "--db", str(db)])
+    if code != 0:
+        row("validate_core", "check_validate_core_contract5", "FAIL",
+            "extract failed: %s" % out[-400:])
+        return False
+    problems = []
+    code, out = run_script([str(SCRIPTS / "validate_core.py"), str(db), "--json"])
+    if code != 0:
+        row("validate_core", "check_validate_core_contract5", "FAIL",
+            "exit %d: %s" % (code, out[-600:]))
+        return False
+    try:
+        payload = json.loads(out[out.index("{"):])
+    except ValueError as exc:
+        row("validate_core", "check_validate_core_contract5", "FAIL",
+            "--json not parseable: %s / %s" % (exc, out[-300:]))
+        return False
+    counts = payload.get("counts", {})
+    for key in ("duplicate_key_rows", "unparseable_dates",
+                "numeric_coercion_failures", "missing_empty_headers"):
+        if not isinstance(counts.get(key), int):
+            problems.append("counts missing %s in %r" % (key, counts))
+    if counts.get("unparseable_dates") != 1:
+        problems.append("unparseable_dates != quarantine count 1: %r" % counts)
+    findings = payload.get("findings", [])
+    provenances = [f.get("cell", "") for f in findings]
+    if not any("TB!B5" in p for p in provenances):
+        problems.append("quarantine finding lost provenance: %r" % provenances[:6])
+    if not any("Mapping!C1" in p for p in provenances):
+        problems.append("empty-header finding lost provenance: %r" % provenances[:6])
+    for f in findings:
+        if not f.get("check") or not f.get("cell"):
+            problems.append("finding without provenance: %r" % f)
+    # human mode still exit 0 with findings lines
+    code, out = run_script([str(SCRIPTS / "validate_core.py"), str(db)])
+    if code != 0 or "finding" not in out:
+        problems.append("human mode broken: exit %d out %s" % (code, out[-300:]))
+    # workbook mode shares the same checks
+    code, out = run_script([str(SCRIPTS / "validate_core.py"), str(workbook), "--json"])
+    if code != 0:
+        problems.append("workbook mode exit %d: %s" % (code, out[-300:]))
+    else:
+        try:
+            payload2 = json.loads(out[out.index("{"):])
+        except ValueError:
+            payload2 = {}
+        if payload2.get("counts", {}).get("unparseable_dates") != 1:
+            problems.append("workbook mode counts off: %r" % payload2.get("counts"))
+    # metadata-only workbook refused loudly
+    code, out = run_script([str(SCRIPTS / "validate_core.py"),
+                            str(FIXTURES / "ZZ-Test-price_list.xlsm")])
+    if code == 0:
+        problems.append("xlsm validate should refuse")
+    detail = "\n".join(problems) if problems else ""
+    row("validate_core", "check_validate_core_contract5",
+        "PASS" if not problems else "FAIL", detail)
+    return not problems
+
+
+# --------------------------------------------------------------------------
+# contract 9
+# --------------------------------------------------------------------------
+
+def check_reconcile_totals_contract9():
+    workbook = FIXTURES / "ZZ-Test-mgmt_accounts.xlsx"
+    db = scratch_db("checks_sqlite_r9.sqlite")
+    code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                            str(workbook), "--db", str(db)])
+    if code != 0:
+        row("reconcile_totals", "check_reconcile_totals_contract9", "FAIL",
+            "extract failed: %s" % out[-400:])
+        return False
+    db_before = sha_of(db)
+    wb_before = sha_of(workbook)
+    problems = []
+    code, out = run_script([str(SCRIPTS / "reconcile_totals.py"), str(db), str(workbook)])
+    if code != 0:
+        row("reconcile_totals", "check_reconcile_totals_contract9", "FAIL",
+            "exit %d: %s" % (code, out[-600:]))
+        return False
+    lines = [ln for ln in out.splitlines()
+             if ln.startswith("reconcile ") and " declared=" in ln]
+    if not lines:
+        problems.append("no reconcile lines: %s" % out[-300:])
+    import re
+    pattern = re.compile(
+        r"^reconcile .+!([A-Z]+\d+) declared=\S+ computed=\S+ delta=\S+ "
+        r"tolerance=\S+ (ok|MISMATCH|declared_not_numeric)$")
+    bad = [ln for ln in lines if not pattern.match(ln)]
+    if bad:
+        problems.append("reconcile line shape broken: %r" % bad[:3])
+    if not any("Income Statement!B8" in ln for ln in lines):
+        problems.append("declared Total row provenance missing: %r" % lines[:6])
+    if "declared=" not in out or "computed=" not in out or "delta=" not in out:
+        problems.append("declared/computed/delta missing")
+    # never edits: db and workbook unchanged
+    if sha_of(db) != db_before:
+        problems.append("reconcile edited the db")
+    if sha_of(workbook) != wb_before:
+        problems.append("reconcile edited the workbook")
+    # --tolerance flag honoured
+    code, out = run_script([str(SCRIPTS / "reconcile_totals.py"), str(db),
+                            str(workbook), "--tolerance", "0.5"])
+    if code != 0 or "tolerance=0.5" not in out:
+        problems.append("--tolerance broken: exit %d out %s" % (code, out[-300:]))
+    # literal declared total reconciles within tolerance on a synthetic sheet
+    tmp = Path(tempfile.mkdtemp(prefix="ZZ-Test-checks-"))
+    try:
+        import xlsxwriter
+        lit = tmp / "ZZ-Test-literal-totals.xlsx"
+        wb = xlsxwriter.Workbook(str(lit))
+        ws = wb.add_worksheet("Totals")
+        ws.write(0, 0, "Item"); ws.write(0, 1, "Amount")
+        ws.write(1, 0, "a"); ws.write(1, 1, 10)
+        ws.write(2, 0, "b"); ws.write(2, 1, 20)
+        ws.write(3, 0, "c"); ws.write(3, 1, 30)
+        ws.write(4, 0, "Total"); ws.write(4, 1, 60)
+        wb.close()
+        dbl = scratch_db("checks_sqlite_r9_lit.sqlite")
+        code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                str(lit), "--db", str(dbl)])
+        if code != 0:
+            problems.append("literal extract failed: %s" % out[-300:])
+        else:
+            code, out = run_script([str(SCRIPTS / "reconcile_totals.py"),
+                                    str(dbl), str(lit)])
+            if code != 0:
+                problems.append("literal reconcile exit %d: %s" % (code, out[-300:]))
+            else:
+                line = [ln for ln in out.splitlines() if ln.startswith("reconcile Totals!")]
+                if not line or " ok" not in line[0]:
+                    problems.append("literal total not ok: %r" % line[:3])
+                if line and "declared=60" not in line[0]:
+                    problems.append("declared value wrong: %r" % line[:2])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    detail = "\n".join(problems) if problems else ""
+    row("reconcile_totals", "check_reconcile_totals_contract9",
+        "PASS" if not problems else "FAIL", detail)
+    return not problems
+
+
+def main():
+    ensure_fixtures()
+    ok4 = check_extract_to_db_contract4()
+    ok5 = check_validate_core_contract5()
+    ok9 = check_reconcile_totals_contract9()
+    fails = [r for r in ROWS if r[2] == "FAIL"]
+    print("")
+    print("checks_sqlite: %d pass, %d fail" % (len(ROWS) - len(fails), len(fails)))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
