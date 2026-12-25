@@ -3,7 +3,9 @@
 
 Rows (invoked by the merged gate once this lane merges; standalone exit 0):
 check_derive_refresh_contract6, check_snapshot_workbook_contract7,
-check_diff_headers_schema_contract8, check_redact_export_contract10.
+check_diff_headers_schema_contract8, check_redact_export_contract10, plus
+check_copy_then_work_guards / check_copy_then_work_mechanism covering the
+AGENTS.md:64 locked/cloud_sync class row per script.
 
 Discipline: every scratch write lands in a temp directory (never the repo
 root, never the tracked absorbed-sheets.json); the index is read read-only —
@@ -57,6 +59,25 @@ def sha256_file(path):
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def index_entry(path, lock_state="clean", pii="none", fmt="xslx"):
+    p = Path(path)
+    return {
+        "id": "fixture", "path": str(p.resolve()), "role": "fixture",
+        "feeds": [], "fed_by": [], "owner": "fixture", "touch_cadence": "once",
+        "format": fmt, "macros": False, "client_data": True,
+        "sha256": sha256_file(p), "last_seen": "2026-12-25",
+        "location_class": "local", "lock_state": lock_state,
+        "formula_density": 0.0, "staleness_status": "fresh",
+        "signoff_state": "draft", "engagement_ref": None,
+        "seasonality_tag": None, "pii_classification": pii,
+        "last_verified_at": None}
+
+
+def write_index(path, entry):
+    Path(path).write_text(json.dumps({"version": 1, "sheets": [entry], "edges": []}),
+                          encoding="utf-8")
 
 
 def read_cells(path, sheet=None):
@@ -116,9 +137,49 @@ def check_derive_refresh_contract6():
         if proc.returncode == 0:
             return row("check_derive_refresh_contract6", False,
                        ".xlsm source not refused")
+        refusal = proc.stdout + proc.stderr
+        if "macros stay inventory" not in refusal:
+            return row("check_derive_refresh_contract6", False,
+                       ".xlsm refusal does not name the macros gate: %r" % refusal[-200:])
         if (tmp / "m.xlsx").exists():
             return row("check_derive_refresh_contract6", False,
                        "refused run wrote output")
+        bad = {"version": 1, "sheets": ["Income Statement"],
+               "columns": {"Income Statement": [0, 999]}}
+        bad_path = tmp / "bad.json"
+        bad_path.write_text(json.dumps(bad), encoding="utf-8")
+        out_bad = tmp / "derived_bad.xlsx"
+        proc = run(["smart-functions/derive_refresh.py", str(source),
+                    str(bad_path), str(out_bad)])
+        if proc.returncode == 0:
+            return row("check_derive_refresh_contract6", False,
+                       "out-of-range columns accepted")
+        if out_bad.exists():
+            return row("check_derive_refresh_contract6", False,
+                       "refused run left the fresh copy behind")
+        before = sha256_file(source)
+        for lock in ("locked", "cloud_sync"):
+            entry = index_entry(source, lock)
+            idx = tmp / ("index6_%s.json" % lock)
+            idx.write_text(json.dumps({"version": 1, "sheets": [entry], "edges": []}),
+                           encoding="utf-8")
+            out_l = tmp / ("derived_%s.xlsx" % lock)
+            proc = run(["smart-functions/derive_refresh.py", str(source),
+                        str(spec_path), str(out_l), "--index", str(idx)])
+            if proc.returncode != 0:
+                return row("check_derive_refresh_contract6", False,
+                           "%s source run exit %d: %s"
+                           % (lock, proc.returncode, proc.stderr[-200:]))
+            if not out_l.is_file():
+                return row("check_derive_refresh_contract6", False,
+                           "%s run wrote no copy" % lock)
+            cells_l = read_cells(out_l)
+            if cells_l["Income Statement"][0][:3] != ["Account", "Jan", "Total"]:
+                return row("check_derive_refresh_contract6", False,
+                           "%s derived view wrong" % lock)
+        if sha256_file(source) != before:
+            return row("check_derive_refresh_contract6", False,
+                       "locked run touched the source")
     return row("check_derive_refresh_contract6", True)
 
 
@@ -336,8 +397,156 @@ def check_redact_export_contract10():
     return row("check_redact_export_contract10", True)
 
 
+def check_copy_then_work_guards():
+    """Per-script guard rows: locked/cloud_sync sources copy-then-work (class row)."""
+    source = fixture("ZZ-Test-mgmt_accounts.xlsx")
+    before = sha256_file(source)
+    csv_fix = fixture("ZZ-Test-csv_export.csv")
+    csv_before = sha256_file(csv_fix)
+    salted = dict(os.environ)
+    salted["EXCEL_REDACT_SALT"] = "guard-salt"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        # snapshot guard: locked source snapshots through the scratch copy
+        entry = index_entry(source, "locked")
+        idx = tmp / "index_snap.json"
+        write_index(idx, entry)
+        archive = tmp / "archive"
+        proc = run(["smart-functions/snapshot_workbook.py", str(source),
+                    "--archive", str(archive), "--index", str(idx)])
+        if proc.returncode != 0:
+            return row("check_copy_then_work_guards", False,
+                       "locked snapshot exit %d: %s" % (proc.returncode, proc.stderr[-200:]))
+        day = archive / date.today().isoformat()
+        snaps = list(day.glob("ZZ-Test-mgmt_accounts__*.xlsx")) if day.is_dir() else []
+        if len(snaps) != 1:
+            return row("check_copy_then_work_guards", False, "locked snapshot missing")
+        if snaps[0].read_bytes() != source.read_bytes():
+            return row("check_copy_then_work_guards", False, "locked snapshot bytes differ")
+        manifest = archive / "manifest.jsonl"
+        lines = manifest.read_text(encoding="utf-8").strip().splitlines()
+        entry_manifest = json.loads(lines[-1])
+        if source.name not in entry_manifest.get("source_path", ""):
+            return row("check_copy_then_work_guards", False,
+                       "manifest source path %r" % entry_manifest.get("source_path"))
+        # diff guard: locked csv drifts through the scratch copy
+        entry_csv = index_entry(csv_fix, "locked", fmt="csv")
+        idx_csv = tmp / "index_diff.json"
+        write_index(idx_csv, entry_csv)
+        proc = run(["smart-functions/diff_headers_schema.py", str(csv_fix),
+                    str(fixture("ZZ-Test-csv_export_baseline.json")), "--strict",
+                    "--index", str(idx_csv)])
+        if proc.returncode != 2:
+            return row("check_copy_then_work_guards", False,
+                       "locked csv --strict exit %d (want 2)" % proc.returncode)
+        if "removed" not in proc.stdout:
+            return row("check_copy_then_work_guards", False,
+                       "locked csv report missing categories: %r" % proc.stdout[-200:])
+        # redact guard: locked source redacts through the scratch copy
+        entry_red = index_entry(source, "locked", pii="none")
+        idx_red = tmp / "index_redact.json"
+        write_index(idx_red, entry_red)
+        out_r = tmp / "shareable_guard.xlsx"
+        proc = run(["smart-functions/redact_export.py", str(source), "--out", str(out_r),
+                    "--index", str(idx_red)], env=salted)
+        if proc.returncode != 0:
+            return row("check_copy_then_work_guards", False,
+                       "locked redact exit %d: %s" % (proc.returncode, proc.stderr[-200:]))
+        if not out_r.is_file():
+            return row("check_copy_then_work_guards", False, "locked redact wrote no copy")
+        cells_r = read_cells(out_r)
+        if cells_r["TB"][0][:4] != ["Account", "Date", "Debit", "Credit"]:
+            return row("check_copy_then_work_guards", False,
+                       "locked redact copy wrong: %r" % (cells_r["TB"][0][:4],))
+        if sha256_file(source) != before or sha256_file(csv_fix) != csv_before:
+            return row("check_copy_then_work_guards", False,
+                       "locked guard run touched a source")
+        # fails closed: an unreadable index refuses cleanly (no traceback)
+        missing = tmp / "absent.json"
+        spec_missing = {"version": 1, "sheets": ["Income Statement"]}
+        spec_path_m = tmp / "spec_m.json"
+        spec_path_m.write_text(json.dumps(spec_missing), encoding="utf-8")
+        probes = [
+            ["smart-functions/derive_refresh.py", str(source), str(spec_path_m), str(tmp / "o.xlsx"), "--index", str(missing)],
+            ["smart-functions/snapshot_workbook.py", str(source), "--archive", str(tmp / "a2"), "--index", str(missing)],
+            ["smart-functions/diff_headers_schema.py", str(csv_fix), str(fixture("ZZ-Test-csv_export_baseline.json")), "--index", str(missing)],
+            ["smart-functions/redact_export.py", str(source), "--out", str(tmp / "o2.xlsx"), "--index", str(missing)],
+        ]
+        for argv in probes:
+            env = salted if argv[0].endswith("redact_export.py") else None
+            proc = run(argv, env=env)
+            if proc.returncode == 0:
+                return row("check_copy_then_work_guards", False,
+                           "unreadable index accepted by %s" % argv[0])
+            if "Traceback" in proc.stdout + proc.stderr:
+                return row("check_copy_then_work_guards", False,
+                           "unreadable index traceback from %s" % argv[0])
+    return row("check_copy_then_work_guards", True)
+
+
+def check_copy_then_work_mechanism():
+    """In-process probe: a locked/cloud_sync source routes through a scratch copy."""
+    import importlib.util
+    source = fixture("ZZ-Test-mgmt_accounts.xlsx")
+    spec = {"version": 1, "sheets": ["Income Statement"],
+            "columns": {"Income Statement": [0, 1, 4]}}
+    mod_path = SF / "derive_refresh.py"
+    mod_spec = importlib.util.spec_from_file_location("derive_refresh_mech", mod_path)
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+    real_mkdtemp = mod.tempfile.mkdtemp
+    calls = []
+
+    def spy(*a, **k):
+        made = real_mkdtemp(*a, **k)
+        calls.append(made)
+        return made
+
+    mod.tempfile.mkdtemp = spy
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            spec_path = tmp / "view.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            for lock in ("locked", "cloud_sync"):
+                entry = index_entry(source, lock)
+                idx = tmp / ("index_mech_%s.json" % lock)
+                write_index(idx, entry)
+                calls.clear()
+                out_m = tmp / ("mech_%s.xlsx" % lock)
+                try:
+                    mod.derive(str(source), str(spec_path), str(out_m), str(idx))
+                except BaseException as exc:  # SafetyRefusal is exit-style
+                    return row("check_copy_then_work_mechanism", False,
+                               "%s derive raised %r" % (lock, exc))
+                if not calls:
+                    return row("check_copy_then_work_mechanism", False,
+                               "%s source opened without a scratch copy" % lock)
+                if not out_m.is_file():
+                    return row("check_copy_then_work_mechanism", False,
+                               "%s derive wrote no copy" % lock)
+            entry = index_entry(source, "clean")
+            idx = tmp / "index_mech_clean.json"
+            write_index(idx, entry)
+            calls.clear()
+            out_c = tmp / "mech_clean.xlsx"
+            try:
+                mod.derive(str(source), str(spec_path), str(out_c), str(idx))
+            except BaseException as exc:
+                return row("check_copy_then_work_mechanism", False,
+                           "clean derive raised %r" % exc)
+            if calls:
+                return row("check_copy_then_work_mechanism", False,
+                           "clean source copied to scratch unnecessarily")
+    finally:
+        mod.tempfile.mkdtemp = real_mkdtemp
+    return row("check_copy_then_work_mechanism", True)
+
+
 CHECKS = [
     check_derive_refresh_contract6,
+    check_copy_then_work_guards,
+    check_copy_then_work_mechanism,
     check_snapshot_workbook_contract7,
     check_diff_headers_schema_contract8,
     check_redact_export_contract10,

@@ -9,18 +9,56 @@ exits 2 on any diff (pipeline use). Baseline JSON schema v1
 {"version":1,"source","sheet","headers"} as documented in
 tests/make_fixtures.py; an invalid baseline refuses non-zero (fails closed,
 never a silent empty report).
+
+Copy-then-work (AGENTS.md:64): a source whose index `lock_state` is locked or
+cloud_sync is copied to scratch before the csv read or the read-only open; the
+original is never the direct open target, and an unreadable index fails closed.
 """
 import argparse
 import csv as _csv
 import json
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import SafetyRefusal, classify_format, open_csv, open_readonly  # noqa: E402
+from common import (  # noqa: E402
+    IndexValidationError, SafetyRefusal, classify_format, load_index,
+    open_csv, open_readonly,
+)
 
 BASELINE_VERSION = 1
+
+
+def lock_states(source, index):
+    wanted = str(Path(source).resolve())
+    return [sheet.get("lock_state")
+            for sheet in index.get("sheets") or []
+            if sheet.get("path") == wanted]
+
+
+def copy_then_work(source, index):
+    source = Path(source)
+    states = lock_states(source, index)
+    if not any(state in ("locked", "cloud_sync") for state in states):
+        return source, None
+    scratch_dir = Path(tempfile.mkdtemp(prefix="copy-then-work-"))
+    scratch = scratch_dir / source.name
+    try:
+        shutil.copyfile(str(source), str(scratch))
+    except OSError as exc:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+        raise SafetyRefusal("copy-then-work failed for %s (%s)" % (source, exc))
+    return scratch, scratch_dir
+
+
+def load_index_or_refuse(path):
+    try:
+        return load_index(path)
+    except IndexValidationError as exc:
+        raise SafetyRefusal("index unreadable: %s (%s)" % (path, exc))
 
 
 def load_baseline(path):
@@ -47,28 +85,40 @@ def load_baseline(path):
     return data
 
 
-def live_headers(path, sheet):
+def live_headers(path, sheet, index_path="absorbed-sheets.json"):
     path = Path(path)
-    token = classify_format(path)
-    if token == "csv":
-        handle, reader = open_csv(path)
-        try:
-            for row in reader:
-                return [str(cell) if cell is not None else "" for cell in row]
-        finally:
-            handle.close()
-        return []
-    workbook = open_readonly(path)
+    index = load_index_or_refuse(index_path)
+    work, scratch = copy_then_work(path, index)
     try:
-        if sheet not in workbook.sheetnames:
-            raise SafetyRefusal("workbook has no sheet %r (have: %s)"
-                                % (sheet, ", ".join(workbook.sheetnames)))
-        ws = workbook[sheet]
-        for row in ws.iter_rows(min_row=1, max_row=1):
-            return ["" if cell.value is None else str(cell.value) for cell in row]
-        return []
+        try:
+            token = classify_format(work)
+        except SafetyRefusal as exc:
+            raise SafetyRefusal(str(exc).replace(str(work), str(path)))
+        if token == "csv":
+            handle, reader = open_csv(work)
+            try:
+                for row in reader:
+                    return [str(cell) if cell is not None else "" for cell in row]
+            finally:
+                handle.close()
+            return []
+        try:
+            workbook = open_readonly(work)
+        except SafetyRefusal as exc:
+            raise SafetyRefusal(str(exc).replace(str(work), str(path)))
+        try:
+            if sheet not in workbook.sheetnames:
+                raise SafetyRefusal("workbook has no sheet %r (have: %s)"
+                                    % (sheet, ", ".join(workbook.sheetnames)))
+            ws = workbook[sheet]
+            for row in ws.iter_rows(min_row=1, max_row=1):
+                return ["" if cell.value is None else str(cell.value) for cell in row]
+            return []
+        finally:
+            workbook.close()
     finally:
-        workbook.close()
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _rename_like(baseline_name, live_name):
@@ -136,16 +186,10 @@ def diff_headers(baseline_headers, live):
     return lines, summary, diffs
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="diff_headers_schema")
-    parser.add_argument("workbook", help="live workbook (.xslx/.csv)")
-    parser.add_argument("baseline", help="baseline.json (schema v1)")
-    parser.add_argument("--strict", action="store_true",
-                        help="exit 2 on any diff (pipeline use)")
-    args = parser.parse_args(argv)
+def run(args):
     try:
         baseline = load_baseline(args.baseline)
-        live = live_headers(args.workbook, baseline["sheet"])
+        live = live_headers(args.workbook, baseline["sheet"], args.index)
     except SafetyRefusal as exc:
         print("diff refused: %s" % exc, file=sys.stderr)
         return 1
@@ -159,5 +203,18 @@ def main(argv=None):
     return 0
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="diff_headers_schema")
+    parser.add_argument("workbook", help="live workbook (.xslx/.csv)")
+    parser.add_argument("baseline", help="baseline.json (schema v1)")
+    parser.add_argument("--strict", action="store_true",
+                        help="exit 2 on any diff (pipeline use)")
+    parser.add_argument("--index", default="absorbed-sheets.json",
+                        help="index path for lock_state (default: absorbed-sheets.json)")
+    parser.set_defaults(fn=run)
+    args = parser.parse_args(argv)
+    raise SystemExit(args.fn(args))
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
