@@ -41,6 +41,7 @@ LANE_CHECKS = [
     ("copy", "tests/checks_copy.py"),
     ("dupes", "tests/checks_dupes.py"),
     ("rowdiff", "tests/checks_rowdiff.py"),
+    ("qa", "tests/checks_qa.py"),
 ]
 
 ROWS = []
