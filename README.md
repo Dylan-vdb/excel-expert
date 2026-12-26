@@ -81,6 +81,26 @@ Stop a run with the `stop` command the launcher prints.
 PRs open as **drafts** against `main`; the PM reviews (full diff + verify
 re-run), then marks ready and merges. House rules: `AGENTS.md`.
 
+## The evolution loop (usage is the refinery)
+
+This tool is not a finished artifact — it is **live agent tooling**. Our
+agents (audrey, audax, the fleet) run these functions on real Excel work;
+**the using is where the code gets refined, hardened and extended**:
+
+1. **Reach for the smart functions first** — they are the safe, proven path.
+2. **When a function falls short on real data** — a value quarantined too
+   eagerly, a layout mis-detected, a command `xl.py` should have had —
+   **file a task**: `tasks/xl-00N.md`, one file, one concrete behavior
+   change. Any agent can draft one; the PM curates the queue.
+3. **A feature-factory run builds it** behind the same verify gate; the PM
+   reviews; the safety invariants are non-negotiable at merge.
+4. **Real-world failure modes harden everyone's tool**: OneDrive
+   `lock_state`, pivot caches, hostile layouts, ZA locale edges — every fix
+   landed here protects every user of every workbook after.
+
+No forking around the functions: if the tool is wrong, the task queue is the
+fix. One hardened core beats N private workarounds.
+
 ## Verify
 
 `python tests/run_checks.py` — generates synthetic fixtures, runs the
