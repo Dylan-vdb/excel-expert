@@ -181,7 +181,7 @@ def check_index_scan_contract1():
 def _entry(sheet_id, path, sha, feeds):
     return {"id": sheet_id, "path": str(path), "role": "test sheet", "feeds": feeds,
             "fed_by": [], "owner": "tester", "touch_cadence": "weekly",
-            "format": "xslx", "macros": False, "client_data": False,
+            "format": "xlsx", "macros": False, "client_data": False,
             "sha256": sha, "last_seen": "2026-12-01", "location_class": "local",
             "lock_state": "clean", "formula_density": 0.0,
             "staleness_status": "fresh", "signoff_state": "draft",

@@ -33,10 +33,10 @@ from openpyxl.utils.datetime import from_excel
 
 WINDOWS_EPOCH = datetime(1899, 12, 30, 0, 0)  # openpyxl default workbook epoch
 
-# Locked index enums, verbatim as written in S9. The format token set keeps
-# the documented `xslx` spelling; it is flagged to PM pre-PR as a one-token
-# correction candidate and is never silently normalized here.
-FORMAT_TOKENS = ("xslx", "xlsm", "xlsb", "csv")
+# Locked index enums. The format token set was documented as `xslx` in S9 (a
+# spec typo the run preserved verbatim and flagged to PM pre-PR); corrected to
+# `xlsx` at PM review 2026-12-25 while the index was still honestly empty.
+FORMAT_TOKENS = ("xlsx", "xlsm", "xlsb", "csv")
 LOCATION_TOKENS = ("local", "onedrive", "network", "dropbox")
 LOCK_TOKENS = ("clean", "locked", "cloud_sync")
 STALENESS_TOKENS = ("fresh", "stale_upstream", "missing", "drifted")
@@ -79,15 +79,15 @@ def classify_format_parts(extension, magic):
     """Return the locked format token for (extension, magic), else None.
 
     Extension names the format; the zip magic (PK\\x03\\x04) backs the Office
-    Open XML container formats (.xslx/.xlsm/.xlsb). .csv carries no magic.
+    Open XML container formats (.xlsx/.xlsm/.xlsb). .csv carries no magic.
     A container extension without container magic classifies as None: never
     fake a format the magic does not support.
     """
     ext = (extension or "").lower()
     if ext == ".csv":
         return "csv"
-    if ext in (".xslx", ".xlsx"):
-        token = "xslx"
+    if ext == ".xlsx":
+        token = "xlsx"
     elif ext == ".xlsm":
         token = "xlsm"
     elif ext == ".xlsb":
@@ -147,7 +147,7 @@ def vba_project_present(path):
     """Macro presence: xl/vbaProject.bin inside the zip namelist.
 
     Metadata-only inventory for .xlsm/.xlsb: the presence flag is read from
-    the zip; VBA is never loaded and never executed. Plain .xslx/.csv report
+    the zip; VBA is never loaded and never executed. Plain .xlsx/.csv report
     False.
     """
     path = Path(path)

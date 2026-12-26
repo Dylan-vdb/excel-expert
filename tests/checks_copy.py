@@ -61,7 +61,7 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def index_entry(path, lock_state="clean", pii="none", fmt="xslx"):
+def index_entry(path, lock_state="clean", pii="none", fmt="xlsx"):
     p = Path(path)
     return {
         "id": "fixture", "path": str(p.resolve()), "role": "fixture",
@@ -356,7 +356,7 @@ def check_redact_export_contract10():
         index = {"version": 1, "sheets": [{
             "id": "mgmt", "path": str(source), "role": "fixture", "feeds": [],
             "fed_by": [], "owner": "fixture", "touch_cadence": "once",
-            "format": "xslx", "macros": False, "client_data": True,
+            "format": "xlsx", "macros": False, "client_data": True,
             "sha256": sha256_file(source), "last_seen": "2026-12-25",
             "location_class": "local", "lock_state": "clean",
             "formula_density": 0.0, "staleness_status": "fresh",
@@ -567,7 +567,7 @@ def check_copy_then_work_mechanism():
                     target = csv_src if stem == "diff_headers_schema" else source
                     calls.clear()
                     entry = index_entry(target, "locked",
-                                       fmt="csv" if stem == "diff_headers_schema" else "xslx")
+                                       fmt="csv" if stem == "diff_headers_schema" else "xlsx")
                     idx = tmp / ("index_mech_%s.json" % stem)
                     write_index(idx, entry)
                     if salt:
@@ -585,7 +585,7 @@ def check_copy_then_work_mechanism():
                                    "%s locked source opened without a scratch copy" % stem)
                     calls.clear()
                     entry = index_entry(target, "clean",
-                                       fmt="csv" if stem == "diff_headers_schema" else "xslx")
+                                       fmt="csv" if stem == "diff_headers_schema" else "xlsx")
                     idx = tmp / ("index_clean_%s.json" % stem)
                     write_index(idx, entry)
                     if salt:

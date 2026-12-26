@@ -137,9 +137,9 @@ def redact(workbook, out, pii_map_path, index_path):
             token = classify_format(work)
         except SafetyRefusal as exc:
             raise SafetyRefusal(str(exc).replace(str(work), str(workbook)))
-        if token != "xslx":
+        if token != "xlsx":
             raise SafetyRefusal(
-                "shareable copies are .xslx; %s classifies as %s" % (workbook, token))
+                "shareable copies are .xlsx; %s classifies as %s" % (workbook, token))
         assert_writes_confined([out], [workbook])
         classified = sheet_classification(index, workbook)
         wb = open_workbook(work)
@@ -217,7 +217,7 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="redact_export")
-    parser.add_argument("workbook", help="source workbook (.xslx)")
+    parser.add_argument("workbook", help="source workbook (.xlsx)")
     parser.add_argument("--out", required=True, help="shareable copy destination")
     parser.add_argument("--pii-map", default=None, help="per-column pii map (json v1)")
     parser.add_argument("--index", default="absorbed-sheets.json",

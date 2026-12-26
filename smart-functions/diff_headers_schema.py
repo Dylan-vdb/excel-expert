@@ -205,7 +205,7 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="diff_headers_schema")
-    parser.add_argument("workbook", help="live workbook (.xslx/.csv)")
+    parser.add_argument("workbook", help="live workbook (.xlsx/.csv)")
     parser.add_argument("baseline", help="baseline.json (schema v1)")
     parser.add_argument("--strict", action="store_true",
                         help="exit 2 on any diff (pipeline use)")

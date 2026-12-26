@@ -31,7 +31,7 @@ def make_sheet(sheet_id="s1", **over):
         "fed_by": [],
         "owner": "owner",
         "touch_cadence": "monthly, first week",
-        "format": "xslx",
+        "format": "xlsx",
         "macros": False,
         "client_data": False,
         "sha256": "a" * 64,
@@ -94,8 +94,8 @@ def test_za_date_table(raw, iso, ambiguous):
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("ext,magic,token", [
-    (".xlsx", PK, "xslx"),
-    (".xslx", PK, "xslx"),
+    (".xlsx", PK, "xlsx"),
+    (".xlsx", PK, "xlsx"),
     (".xlsm", PK, "xlsm"),
     (".xlsb", PK, "xlsb"),          # extension + magic only: no file faked
     (".csv", None, "csv"),
@@ -115,7 +115,7 @@ def test_classify_format_real_files(tmp_path):
     wb.active["A1"] = 1
     xlsx = tmp_path / "t.xlsx"
     wb.save(xlsx)
-    assert common.classify_format(xlsx) == "xslx"
+    assert common.classify_format(xlsx) == "xlsx"
     csv = tmp_path / "t.csv"
     csv.write_text("a,b\n1,2\n", encoding="utf-8")
     assert common.classify_format(csv) == "csv"
@@ -254,7 +254,7 @@ def test_index_duplicate_ids_error():
 
 
 def test_index_locked_enums_verbatim():
-    sheet = make_sheet("a", format="xslx")  # locked token keeps documented spelling
+    sheet = make_sheet("a", format="xlsx")  # locked token keeps documented spelling
     errors, _ = common.validate_index(index_with([sheet], []))
     assert errors == []
     bad = make_sheet("a", format="xlsx")  # not the locked token: refused, never normalized

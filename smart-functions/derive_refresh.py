@@ -142,9 +142,9 @@ def derive(source, spec_path, out, index_path="absorbed-sheets.json"):
             token = classify_format(work)
         except SafetyRefusal as exc:
             raise SafetyRefusal(str(exc).replace(str(work), str(source)))
-        if token != "xslx":
+        if token != "xlsx":
             raise SafetyRefusal(
-                "derived views recompute .xslx only; %s classifies as %s "
+                "derived views recompute .xlsx only; %s classifies as %s "
                 "(macros stay inventory)" % (source, token))
         assert_writes_confined([out], [source])
         workbook = open_workbook(work)
@@ -201,7 +201,7 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="derive_refresh")
-    parser.add_argument("source", help="source workbook (.xslx)")
+    parser.add_argument("source", help="source workbook (.xlsx)")
     parser.add_argument("view_spec", help="view-spec.json (schema v1)")
     parser.add_argument("out", help="fresh copy the derived view recomputes into")
     parser.add_argument("--index", default="absorbed-sheets.json",
