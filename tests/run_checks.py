@@ -39,6 +39,7 @@ LANE_CHECKS = [
     ("readtrio", "tests/checks_readtrio.py"),
     ("sqlite", "tests/checks_sqlite.py"),
     ("copy", "tests/checks_copy.py"),
+    ("rowdiff", "tests/checks_rowdiff.py"),
 ]
 
 ROWS = []
