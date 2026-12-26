@@ -27,6 +27,7 @@ from common import (
     cell_ref,
     cell_iso,
     classify_format,
+    error_literal,
     open_cached,
     open_workbook,
     sha256_file,
@@ -188,6 +189,8 @@ def coerce_cell(value):
         return None, "unparseable_date"
     if _numeric_like(text):
         return None, "unparseable_number"  # never guess a locale the core refuses
+    if error_literal(text):
+        return None, "error_literal"  # closed seven, any data cell any column
     return text, None
 
 
@@ -199,11 +202,18 @@ def _date_like(text):
 
 
 def _numeric_like(text):
-    """Numeric-shaped text (digits with locale markers dot/comma/NBSP/R)."""
-    body = text
+    """Numeric-shaped text (digits with locale markers dot/comma/NBSP/R).
+
+    Extended to parens-wrapped and R-inside-parens accounting shapes so an
+    unparseable accounting form quarantines unparseable_number (cell+raw+
+    reason) instead of sliding into tables as a string. Valid parens
+    negatives parse earlier via za_number; this gate catches only the shapes
+    za_number refused (malformed parens, dot-decimal inside parens, ...).
+    """
+    body = text.replace("\u00a0", "").replace(" ", "")
+    body = body.replace("(", "").replace(")", "")
     if body.startswith("R"):
         body = body[1:]
-    body = body.replace("\u00a0", "").replace(" ", "")
     if not re.fullmatch(r"[+-]?[\d.,]+", body):
         return False
     return re.search(r"\d", body) is not None
