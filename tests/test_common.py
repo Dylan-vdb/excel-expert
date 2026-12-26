@@ -67,6 +67,22 @@ def make_sheet(sheet_id="s1", **over):
     ("", None),
     ("12,500.00", None),  # thousands-comma then dot: not en_ZA, quarantine
     ("abc", None),
+    # S1 accounting negatives: outer parens -> negative, R inside parens too
+    ("(R 1\u00a0234,56)", -1234.56),
+    ("(1 100 000,00)", -1100000.0),
+    ("(R 9 800,00)", -9800.0),
+    ("(12 500,00)", -12500.0),
+    ("(R4 250,75)", -4250.75),
+    ("(R 1 234,56)", -1234.56),
+    # malformed parens text never parses -> caller quarantines, never guessed
+    ("(R 1 234,56", None),
+    ("(abc)", None),
+    ("(see 5)", None),
+    ("()", None),
+    ("(R)", None),
+    # dot-decimal stays rejected inside parens too
+    ("(12.5)", None),
+    ("(R 12.5)", None),
 ])
 def test_za_number_table(raw, expected):
     assert common.za_number(raw) == expected
@@ -82,11 +98,84 @@ def test_za_number_table(raw, expected):
     (date(2026, 3, 15), "2026-03-15", False),
     (datetime(2026, 3, 15, 10, 0), "2026-03-15", False),
     (None, None, False),
+    # S1 ISO year-first: 4-digit lead dash-only, unambiguous, lead width decides
+    ("2026-10-31", "2026-10-31", False),
+    ("2026-1-5", "2026-01-05", False),
+    ("2026-02-30", None, False),   # invalid calendar -> unparseable, never guess
+    ("2026-13-01", None, False),
+    ("2026-99-99", None, False),
+    # slash year-first stays unparseable (excluded, limit documented)
+    ("2026/10/31", None, False),
+    # dash DD/MM day-first regression row (parses today, preserved)
+    ("15-03-2026", "2026-03-15", False),
+    # dot-dates day-first by locale, never MM.DD guessing
+    ("05.02.2026", "2026-02-05", False),
+    ("31.10.2026", "2026-10-31", False),
+    ("25.12.2026", "2026-12-25", False),
+    ("10.11.2026", "2026-11-10", False),
+    ("29.02.2028", "2028-02-29", False),
+    ("29.02.2026", None, False),   # invalid calendar -> unparseable
+    ("32.01.2026", None, False),
+    ("13.13.2026", None, False),
 ])
 def test_za_date_table(raw, iso, ambiguous):
     got_iso, got_amb = common.za_date(raw)
     assert got_iso == iso
     assert got_amb is ambiguous
+
+
+def test_za_date_yearless_run_clock(monkeypatch):
+    monkeypatch.setenv("EXCEL_SMART_RUN_DATE", "2026-10-31")
+    # non-adjacent month takes the run-clock year, unambiguous
+    assert common.za_date("05.02") == ("2026-02-05", False)
+    assert common.za_date("15.07") == ("2026-07-15", False)
+    assert common.za_date("31.03") == ("2026-03-31", False)
+    # current-or-adjacent month -> quarantine never guess (None, True)
+    assert common.za_date("05.10") == (None, True)   # run month Oct
+    assert common.za_date("15.09") == (None, True)   # month-1 Sep
+    assert common.za_date("18.11") == (None, True)   # month+1 Nov
+    assert common.za_date("31.10") == (None, True)
+    # year-less invalid calendar -> unparseable, never guess
+    assert common.za_date("31.02") == (None, False)
+    assert common.za_date("00.13") == (None, False)
+    # year boundary: Dec run clock adjacent wraps to Jan
+    monkeypatch.setenv("EXCEL_SMART_RUN_DATE", "2026-12-15")
+    assert common.za_date("05.01") == (None, True)   # Dec+1 wraps Jan
+    assert common.za_date("18.11") == (None, True)   # Dec-1 Nov
+    assert common.za_date("05.07") == ("2026-07-05", False)
+    # unset clock falls back to today, never crashes
+    monkeypatch.delenv("EXCEL_SMART_RUN_DATE", raising=False)
+    iso, amb = common.za_date("05.07")
+    assert amb is False
+
+
+@pytest.mark.parametrize("raw", [
+    "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A",
+])
+def test_error_literal_closed_seven(raw):
+    assert common.error_literal(raw) is True
+    assert common.error_literal("  " + raw + " ") is True  # strip, then exact
+
+
+@pytest.mark.parametrize("raw", [
+    "#ref!", "#Ref!", "#REF", "REF!", "#FOO!", " #N/Ax", "N/A",
+    "not-a-literal", "", "#div/0!", None, 5,
+])
+def test_error_literal_negative_rows(raw):
+    # closed gate, no over-match: near-misses stay strings for their callers
+    assert common.error_literal(raw) is False
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("A\u00a0 B\tc ", "a b c"),
+    ("  X  ", "x"),
+    ("ZZ-Test\u00a0Broker\u00a0A", "zz-test broker a"),
+    (None, ""),
+    (5, "5"),
+    ("", ""),
+])
+def test_norm_text_table(value, expected):
+    assert common.norm_text(value) == expected
 
 
 # --------------------------------------------------------------------------
@@ -257,7 +346,7 @@ def test_index_locked_enums_verbatim():
     sheet = make_sheet("a", format="xlsx")  # locked token keeps documented spelling
     errors, _ = common.validate_index(index_with([sheet], []))
     assert errors == []
-    bad = make_sheet("a", format="xlsx")  # not the locked token: refused, never normalized
+    bad = make_sheet("a", format="xslx")  # S9 typo token, not locked: refused
     errors2, _ = common.validate_index(index_with([bad], []))
     assert any("format" in e for e in errors2)
     for field, bad_value in [("location_class", "cloud"), ("lock_state", "Locked"),

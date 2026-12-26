@@ -235,6 +235,97 @@ def write_csv_export(dest):
         json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
 
 
+
+
+# --------------------------------------------------------------------------
+# xl-008 S1: BROKING-pattern hostile book + paired register (ZZ-Test only)
+# --------------------------------------------------------------------------
+
+HOSTILE_TABS = [
+    ("FEB", [
+        (1, "ZZ-Test Broker A", "(R 1\u00a0234,56)", "05.02.2026", "05.02", "ZZ-Test broker a"),
+        (2, "ZZ-Test Broker B", 12500.5, "12.02.2026", "12.02", "Broker B (Pty) Ltd"),
+        (3, "ZZ-Test Broker C", "(1 100 000,00)", "28.02.2026", "28.02", "ZZ-TEST BROKER C"),
+        (4, "ZZ-Test Broker D", "#REF!", "03.02.2026", "03.02", "zz-test broker d"),
+    ]),
+    ("MARCH2026", [
+        (1, "ZZ-Test Broker E", "R4 250,75", "15.03.2026", "15.03", "ZZ-Test broker e"),
+        (2, "ZZ-Test Broker F", "#VALUE!", "20.03.2026", "20.03", "Broker F (Pty) Ltd"),
+        (3, "ZZ-Test Broker G", "-2 150,25", "31.03.2026", "31.03", "ZZ-TEST BROKER G"),
+        (4, "ZZ-Test Broker H", "(R 9 800,00)", "05.03.2026", "05.03", "zz-test broker h"),
+    ]),
+    ("NOV26", [
+        (1, "ZZ-Test Broker I", "6 200,25", "10.11.2026", "10.11", "ZZ-Test broker i"),
+        (2, "ZZ-Test Broker J", "#DIV/0!", "25.11.2026", "25.11", "Broker J (Pty) Ltd"),
+        (3, "ZZ-Test Broker K", "(1 234,56)", "30.11.2026", "30.11", "ZZ-TEST BROKER K"),
+        (4, "ZZ-Test Broker L", "150,00", "18.11.2026", "18.11", "zz-test broker l"),
+    ]),
+]
+HOSTILE_FIELDS = ["Ref", "Entity", "Amount", "DotDate", "YearlessDate", "Alias"]
+
+
+def write_hostile_tab(ws, bold, rows):
+    ws.merge_range(0, 0, 0, len(HOSTILE_FIELDS) - 1, "Broking Register", bold)
+    for col, text in enumerate(HOSTILE_FIELDS):
+        ws.write(1, col, text, bold)
+    for r, (ref, entity, amount, dot, yearless, alias) in enumerate(rows, start=2):
+        ws.write(r, 0, ref)
+        ws.write(r, 1, entity)
+        ws.write(r, 2, amount)
+        ws.write(r, 3, dot)
+        ws.write(r, 4, yearless)
+        ws.write(r, 5, alias)
+    ws.write(len(rows) + 2, 0, "Total")
+    ws.write_formula(len(rows) + 2, 2, "=SUM(C3:C%d)" % (len(rows) + 2))
+
+
+def build_hostile_book(path):
+    wb = xlsxwriter.Workbook(str(path))
+    bold = wb.add_format({"bold": True})
+    for tab, rows in HOSTILE_TABS:
+        ws = wb.add_worksheet(tab)
+        write_hostile_tab(ws, bold, rows)
+    for name in ("Sheet1", "Sheet2", "Sheet3"):
+        wb.add_worksheet(name)  # empty default-named WIP tabs, out of scope
+    hidden = wb.add_worksheet("LedgerH")
+    hidden.hide()
+    hidden.write(0, 0, "ZZ-Test Ledger H", bold)
+    hidden.write(1, 0, "R 1 000,00")
+    pivot = wb.add_worksheet("PivotSummary")
+    pivot.write(0, 0, "PivotSummary cache", bold)
+    pivot.write(1, 0, "source: FEB")
+    wb.close()
+
+
+REGISTER_FIELDS = ["Ref", "Name", "Amount", "Status", "Region"]
+REGISTER_A = [
+    ("K-01", "ZZ-Test Alpha", 1000.0, "open", "North"),
+    ("K-02", "ZZ-Test Bravo", 2500.5, "closed", "South"),
+    ("K-03", "ZZ-Test Charlie", 4300.0, "open", "East"),
+    ("K-04", "ZZ-Test Delta", 12500.0, "open", "West"),
+    ("K-05", "ZZ-Test Echo", 800.25, "closed", "North"),
+]
+REGISTER_B = [
+    ("K-02", "ZZ-Test Bravo", 2500.5, "closed", "South"),
+    ("K-03", "ZZ-Test Charlie", 4300.0, "open", "East"),
+    ("K-04", "ZZ-Test Delta", 12600.0, "open", "West"),       # CHANGED amount
+    ("K-05", "ZZ-Test Echo", 800.25, "flagged", "North"),     # flag flip
+    ("K-06", "ZZ-Test Foxtrot", 900.0, "open", "South"),      # NEW row
+    ("K-07", "ZZ-Test Foxtrot", 900.0, "open", "South"),     # re-capture pair: same substantive fields, different key
+]
+
+
+def write_register(path, rows):
+    wb = xlsxwriter.Workbook(str(path))
+    bold = wb.add_format({"bold": True})
+    ws = wb.add_worksheet("Register")
+    for col, text in enumerate(REGISTER_FIELDS):
+        ws.write(0, col, text, bold)
+    for r, row in enumerate(rows, start=1):
+        ws.write_row(r, 0, row)
+    wb.close()
+
+
 def generate(dest):
     dest.mkdir(parents=True, exist_ok=True)
     for child in sorted(dest.iterdir()):
@@ -246,6 +337,9 @@ def generate(dest):
     build_mgmt_accounts(dest / "ZZ-Test-mgmt_accounts_1904.xlsx", date_1904=True)
     build_price_list(dest / "ZZ-Test-price_list.xlsm")
     write_csv_export(dest)
+    build_hostile_book(dest / "ZZ-Test-broking_hostile.xlsx")
+    write_register(dest / "ZZ-Test-register_vA.xlsx", REGISTER_A)
+    write_register(dest / "ZZ-Test-register_vB.xlsx", REGISTER_B)
     for child in sorted(dest.iterdir()):
         print("fixture", child.name)
 

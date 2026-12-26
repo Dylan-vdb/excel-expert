@@ -31,6 +31,9 @@ EXPECTED_FIXTURES = [
     "ZZ-Test-price_list.xlsm",
     "ZZ-Test-csv_export.csv",
     "ZZ-Test-csv_export_baseline.json",
+    "ZZ-Test-broking_hostile.xlsx",
+    "ZZ-Test-register_vA.xlsx",
+    "ZZ-Test-register_vB.xlsx",
 ]
 LANE_CHECKS = [
     ("readtrio", "tests/checks_readtrio.py"),

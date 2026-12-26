@@ -15,13 +15,14 @@ verbatim formula text. Declared totals read their cached values the same way
 (open_cached), so declared and computed agree on the cached view.
 """
 import argparse
+import json
 import sqlite3
 import sys
 from datetime import date, datetime
 from pathlib import Path
 
-from common import (SafetyRefusal, classify_format, open_cached, open_workbook,
-                    sha256_file, za_number)
+from common import (SafetyRefusal, classify_format, error_literal, open_cached,
+                    open_workbook, sha256_file, za_number)
 
 
 def slug_for_sheet(cur, sheet_name):
@@ -84,6 +85,7 @@ def run(args):
         if cur.fetchone() is None:
             raise SafetyRefusal("db lacks _sheet_names metadata: %s" % db_path)
         lines = []
+        unresolved = []
         for worksheet in workbook.worksheets:
             sheet_name = worksheet.title
             slug = slug_for_sheet(cur, sheet_name)
@@ -95,13 +97,20 @@ def run(args):
             cached_ws = cached_wb[sheet_name]
             header_row = header_row_for(cur, sheet_name)
             reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols,
-                            width, sheet_name, tolerance, header_row)
+                            width, sheet_name, tolerance, header_row,
+                            unresolved=unresolved)
         for line in lines:
             print(line)
+        for entry in unresolved:
+            print("warn reconcile_totals unresolved error literal %s raw=%r "
+                  "excluded from totals sum, never substituted"
+                  % (entry["cell"], entry["raw"]))
         after = sha256_file(workbook_path)
         if before != after:
             raise SafetyRefusal("workbook changed during reconcile: %s" % workbook_path)
         print("reconcile done; workbook unchanged (%s)" % before[:12])
+        if getattr(args, "json", False):
+            print(json.dumps({"unresolved_error_literals": unresolved}, indent=2))
         return 0
     finally:
         conn.close()
@@ -110,7 +119,7 @@ def run(args):
 
 
 def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
-                    sheet_name, tolerance, header_row):
+                    sheet_name, tolerance, header_row, unresolved=None):
     """One sheet's declared totals against its extracted region.
 
     header_row is the detected header worksheet row carried by extract_to_db;
@@ -161,7 +170,7 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
             if _numeric(cached_value):
                 declared_num = float(cached_value)
             if isinstance(raw, str) and str(raw).strip().startswith("="):
-                fallback = _sum_ref_fallback(cached_ws, raw)
+                fallback = _sum_ref_fallback(cached_ws, raw, sheet_name, unresolved)
                 if fallback is not None:
                     declared_num = float(fallback)
             computed = _sum_column(cur, slug, cols, table_rows, wb_rows,
@@ -246,13 +255,18 @@ def _excluded_rows(cur, slug, cols, table_rows, declared, label_col, header_row)
     return excluded
 
 
-def _sum_ref_fallback(cached_ws, formula):
+def _sum_ref_fallback(cached_ws, formula, sheet_name=None, unresolved=None):
     """Recompute a declared =SUM(range) from cached workbook values.
 
     XlsxWriter fixtures (and uncached saves) carry placeholder cached 0, so a
     declared formula total reads 0 and audits false MISMATCH; when the
     formula is a simple single-range SUM the declared total falls back to the
     cached cells it references. Other formulas keep the cached-value read.
+
+    Cells the ZA parser refuses (number is None) keep the refusal: never
+    substituted, never guessed. Error-literal cells are collected
+    (sheet!cell provenance + raw) into unresolved instead of being silently
+    skipped from the totals sum.
     """
     import re
     match = re.match(r"^=\s*SUM\s*\(\s*([A-Za-z]+\d+)\s*:\s*([A-Za-z]+\d+)\s*\)\s*$",
@@ -277,8 +291,9 @@ def _sum_ref_fallback(cached_ws, formula):
         r1, r2 = min(r1, r2), max(r1, r2)
     from datetime import date, datetime as _dt
     total = None
-    for row in cached_ws.iter_rows(min_row=r1, max_row=r2):
-        for cell in row[c1 - 1:c2]:
+    for row_no, row in enumerate(cached_ws.iter_rows(min_row=r1, max_row=r2),
+                                 start=r1):
+        for offset, cell in enumerate(row[c1 - 1:c2]):
             value = cell.value
             if value is None or isinstance(value, bool):
                 continue
@@ -286,7 +301,12 @@ def _sum_ref_fallback(cached_ws, formula):
                 continue
             number = value if isinstance(value, (int, float)) else za_number(value)
             if number is None:
-                continue
+                if error_literal(value):
+                    ref = _cell_ref(row_no, c1 + offset)
+                    where = "%s!%s" % (sheet_name or cached_ws.title, ref)
+                    if unresolved is not None:
+                        unresolved.append({"cell": where, "raw": str(value)})
+                continue  # refusal kept: never substitute, never guess 0
             total = (total or 0.0) + float(number)
     return total if total is not None else 0.0
 
@@ -354,6 +374,8 @@ def main(argv=None):
     parser.add_argument("db")
     parser.add_argument("workbook")
     parser.add_argument("--tolerance", type=float, default=0.01)
+    parser.add_argument("--json", action="store_true",
+                        help="pipeline output: unresolved error literals as JSON")
     parser.set_defaults(fn=run)
     args = parser.parse_args(argv)
     try:
