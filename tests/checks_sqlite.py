@@ -27,6 +27,9 @@ EXPECTED = [
     "ZZ-Test-mgmt_accounts_1904.xlsx",
     "ZZ-Test-price_list.xlsm",
     "ZZ-Test-csv_export.csv",
+    "ZZ-Test-broking_hostile.xlsx",
+    "ZZ-Test-register_vA.xlsx",
+    "ZZ-Test-register_vB.xlsx",
 ]
 
 ROWS = []
@@ -511,11 +514,158 @@ def check_reconcile_totals_contract9():
     return not problems
 
 
+# --------------------------------------------------------------------------
+# S1 parser hardening: hostile book + closed gates (xl-008 slice s1-parser)
+# --------------------------------------------------------------------------
+
+def check_s1_parser_rows():
+    os.environ["EXCEL_SMART_RUN_DATE"] = "2026-10-31"  # lanes freeze the run clock
+    problems = []
+    hostile = FIXTURES / "ZZ-Test-broking_hostile.xlsx"
+    before = sha_of(hostile)
+    db = scratch_db("checks_sqlite_s1_hostile.sqlite")
+    code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                            str(hostile), "--db", str(db)])
+    if code != 0:
+        row("s1_parser", "check_s1_parser_rows", "FAIL",
+            "hostile extract exit %d: %s" % (code, out[-500:]))
+        return False
+    q = db_rows(db, "SELECT sheet, cell, raw, reason FROM quarantine")
+    err = [r for r in q if r[3] == "error_literal"]
+    want = {("FEB", "C6", "#REF!"), ("MARCH2026", "C4", "#VALUE!"),
+            ("NOV26", "C4", "#DIV/0!")}
+    got = {(r[0], r[1], r[2]) for r in err}
+    if got != want:
+        problems.append("error_literal rows wrong: %r want %r" % (sorted(got), sorted(want)))
+    # strings column intact: entity/alias drift pass through verbatim
+    ent = db_rows(db, 'SELECT entity FROM feb ORDER BY rowid')
+    if [r[0] for r in ent][:4] != ["ZZ-Test Broker A", "ZZ-Test Broker B",
+                                   "ZZ-Test Broker C", "ZZ-Test Broker D"]:
+        problems.append("entity strings mangled: %r" % (ent[:4],))
+    ali = db_rows(db, "SELECT alias FROM feb WHERE ref=1")
+    if ali != [("ZZ-Test broker a",)]:
+        problems.append("alias drift string not preserved verbatim: %r" % (ali,))
+    # parens accounting negatives parse negative; plain numbers unchanged
+    amt = db_rows(db, "SELECT ref, amount FROM feb ORDER BY rowid")
+    if amt[0][1] != -1234.56 or amt[2][1] != -1100000.0 or amt[1][1] != 12500.5:
+        problems.append("feb amounts wrong: %r" % (amt[:4],))
+    if db_rows(db, "SELECT amount FROM march2026 WHERE ref=4") != [(-9800.0,)]:
+        problems.append("(R 9 800,00) not negative: %r" % db_rows(db, "SELECT amount FROM march2026 WHERE ref=4"))
+    if db_rows(db, "SELECT amount FROM nov26 WHERE ref=3") != [(-1234.56,)]:
+        problems.append("(1 234,56) not negative")
+    if db_rows(db, "SELECT amount FROM march2026 WHERE ref=1") != [(4250.75,)]:
+        problems.append("R4 250,75 plain parse broken")
+    # dot-dates day-first by locale, never MM.DD
+    if db_rows(db, "SELECT dotdate FROM nov26 WHERE ref=1") != [("2026-11-10",)]:
+        problems.append("10.11.2026 not day-first: %r" % db_rows(db, "SELECT dotdate FROM nov26 WHERE ref=1"))
+    if db_rows(db, "SELECT dotdate FROM feb WHERE ref=1") != [("2026-02-05",)]:
+        problems.append("05.02.2026 not day-first")
+    # year-less: adjacent month quarantines never guess; non-adjacent run-year
+    yl = db_rows(db, "SELECT yearlessdate FROM nov26 ORDER BY rowid LIMIT 4")
+    if yl != [(None,)] * 4:
+        problems.append("yearless adjacent month not quarantined: %r" % (yl,))
+    amb = [r for r in q if r[3] == "ambiguous_date" and r[0] == "NOV26"]
+    if sorted((r[1], r[2]) for r in amb) != [("E3", "10.11"), ("E4", "25.11"),
+                                             ("E5", "30.11"), ("E6", "18.11")]:
+        problems.append("yearless adjacent quarantine rows wrong: %r" % (amb,))
+    if db_rows(db, "SELECT yearlessdate FROM feb WHERE ref=1") != [("2026-02-05",)]:
+        problems.append("yearless non-adjacent run-year parse broken")
+    if db_rows(db, "SELECT yearlessdate FROM march2026 WHERE ref=1") != [("2026-03-15",)]:
+        problems.append("yearless march run-year parse broken")
+    # ISO any column parses unambiguous; slash year-first stays unparseable;
+    # near-miss literals stay strings (closed gate, no over-match)
+    tmp = Path(tempfile.mkdtemp(prefix="ZZ-Test-checks-"))
+    try:
+        import xlsxwriter
+        iso = tmp / "ZZ-Test-s1iso.xlsx"
+        wb = xlsxwriter.Workbook(str(iso))
+        ws = wb.add_worksheet("Data")
+        ws.write(0, 0, "Date"); ws.write(0, 1, "Amount")
+        ws.write(1, 0, "2026-10-31"); ws.write(1, 1, 10)
+        ws.write(2, 0, "2026/10/31"); ws.write(2, 1, 20)
+        ws.write(3, 0, "note"); ws.write(3, 1, "#ref!")
+        ws.write(4, 0, "tag"); ws.write(4, 1, "#FOO!")
+        wb.close()
+        dbi = scratch_db("checks_sqlite_s1_iso.sqlite")
+        code, out = run_script([str(SCRIPTS / "extract_to_db.py"),
+                                str(iso), "--db", str(dbi)])
+        if code != 0:
+            problems.append("iso extract exit %d" % code)
+        else:
+            dates = db_rows(dbi, "SELECT date FROM data ORDER BY rowid")
+            if dates[0][0] != "2026-10-31":
+                problems.append("ISO 2026-10-31 not parsed unambiguous: %r" % (dates[:3],))
+            qi = db_rows(dbi, "SELECT cell, raw, reason FROM quarantine")
+            slash = [r for r in qi if "2026/10/31" in (r[1] or "")]
+            if not slash or slash[0][2] != "unparseable_date":
+                problems.append("slash year-first not quarantined unparseable_date: %r" % (slash,))
+            allrows = db_rows(dbi, "SELECT date, amount FROM data ORDER BY rowid")
+            if allrows[2] != ("note", "#ref!"):
+                problems.append("#ref! over-matched: %r" % (allrows,))
+            if any(r[2] == "error_literal" for r in qi):
+                problems.append("near-miss literals quarantined as error_literal: %r" % (qi,))
+            if allrows[3] != ("tag", "#FOO!"):
+                problems.append("#FOO! string not preserved: %r" % (allrows,))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # reconcile: error literals collected unresolved, never silently excluded,
+    # never substituted 0; totals math unchanged (ok lines, no MISMATCH)
+    code, out = run_script([str(SCRIPTS / "reconcile_totals.py"), str(db),
+                            str(hostile), "--json"])
+    if code != 0:
+        problems.append("hostile reconcile exit %d: %s" % (code, out[-400:]))
+    else:
+        for cell in ("FEB!C6", "MARCH2026!C4", "NOV26!C4"):
+            if cell not in out:
+                problems.append("unresolved error literal %s not reported" % cell)
+        if "raw='#REF!'" not in out or "raw='#VALUE!'" not in out or "raw='#DIV/0!'" not in out:
+            problems.append("unresolved raws missing from warn lines")
+        try:
+            payload = json.loads(out[out.index("{"):])
+        except ValueError as exc:
+            payload = {}
+            problems.append("reconcile --json not parseable: %s" % exc)
+        uns = payload.get("unresolved_error_literals") or []
+        cells = sorted(e.get("cell") for e in uns)
+        if cells != ["FEB!C6", "MARCH2026!C4", "NOV26!C4"]:
+            problems.append("unresolved_error_literals wrong: %r" % (cells,))
+        for sheet in ("FEB", "MARCH2026", "NOV26"):
+            if not any(ln.startswith("reconcile %s!C7" % sheet) and " ok" in ln
+                       for ln in out.splitlines()):
+                problems.append("%s total not ok (never substitute 0)" % sheet)
+        if "MISMATCH" in out:
+            problems.append("false MISMATCH on hostile book")
+    # validate_core: error_literal findings + counts not missed
+    code, out = run_script([str(SCRIPTS / "validate_core.py"), str(db), "--json"])
+    if code != 0:
+        problems.append("validate hostile exit %d" % code)
+    else:
+        try:
+            payload = json.loads(out[out.index("{"):])
+        except ValueError:
+            payload = {}
+        errf = [f for f in payload.get("findings", []) if f.get("check") == "error_literals"]
+        if sorted(f.get("cell") for f in errf) != ["FEB!C6", "MARCH2026!C4", "NOV26!C4"]:
+            problems.append("error_literals findings wrong: %r" % (errf,))
+        cnt = payload.get("counts", {}).get("error_literals")
+        if cnt != 3:
+            problems.append("error_literals count wrong: %r" % cnt)
+        detail = [f for f in errf if "reason=error_literal raw='#REF!'" in f.get("detail", "")]
+        if not detail:
+            problems.append("error_literal finding detail missing reason/raw")
+    if sha_of(hostile) != before:
+        problems.append("hostile book changed by the lane")
+    detail = "\n".join(problems) if problems else ""
+    row("s1_parser", "check_s1_parser_rows", "PASS" if not problems else "FAIL", detail)
+    return not problems
+
+
 def main():
     ensure_fixtures()
     ok4 = check_extract_to_db_contract4()
     ok5 = check_validate_core_contract5()
     ok9 = check_reconcile_totals_contract9()
+    oks1 = check_s1_parser_rows()
     fails = [r for r in ROWS if r[2] == "FAIL"]
     print("")
     print("checks_sqlite: %d pass, %d fail" % (len(ROWS) - len(fails), len(fails)))

@@ -298,8 +298,13 @@ def za_number(raw):
 
     Accepts NBSP or plain-space thousands separators, an optional leading
     R (currency) prefix, and the comma decimal separator explicit en_ZA
-    ("12 500,00", "R4 250,75", "-2 150,25"). Never guesses: anything that
-    does not parse returns None so the caller quarantines (sheet, cell, raw).
+    ("12 500,00", "R4 250,75", "-2 150,25"). Accounting negatives wrapped in
+    outer parentheses ("(R 1 234,56)", "(1 100 000,00)", R inside the parens
+    too) parse to their negative value: strip the outer parens -> sign minus,
+    then the existing R-prefix/NBSP/comma rules apply unchanged. Dot-decimal
+    stays rejected (inside parens too). Malformed parens text returns None.
+    Never guesses: anything that does not parse returns None so the caller
+    quarantines (sheet, cell, raw).
     """
     if raw is None:
         return None
@@ -310,27 +315,77 @@ def za_number(raw):
     text = str(raw).strip()
     if not text:
         return None
+    negative = False
     if text.startswith("R"):
         text = text[1:].strip()
+    if text.startswith("(") and text.endswith(")") and len(text) >= 2:
+        inner = text[1:-1].strip()
+        if not inner:
+            return None
+        negative = True
+        text = inner
+        if text.startswith("R"):
+            text = text[1:].strip()  # R inside the parens ("(R 1 234,56)")
     if "." in text:
         return None  # dot decimal is not explicit en_ZA -> quarantine, never guess
     cleaned = ZA_SPACE.sub("", text)
     cleaned = cleaned.replace(",", ".")
     try:
-        return float(cleaned)
+        parsed = float(cleaned)
     except ValueError:
         return None
+    return -parsed if negative else parsed
+
+
+def _valid_ymd(year, month, day):
+    """Calendar-valid (year, month, day)? Invalid components never guess."""
+    if not (1 <= month <= 12):
+        return False
+    try:
+        date(year, month, day)
+    except ValueError:
+        return False
+    return True
+
+
+def _run_clock_date():
+    """Run clock for year-less DD.MM: EXCEL_SMART_RUN_DATE env override.
+
+    Env value is an ISO YYYY-MM-DD date; unset or unparseable falls back to
+    date.today() so the parser never crashes on a bad clock value.
+    """
+    import os
+    raw = os.environ.get("EXCEL_SMART_RUN_DATE", "").strip()
+    if raw:
+        try:
+            return date(*[int(part) for part in raw.split("-")[:3]])
+        except (ValueError, TypeError):
+            pass
+    return date.today()
 
 
 def za_date(raw):
     """Parse a ZA date -> (iso, ambiguous).
 
-    Explicit en_ZA DD/MM/YYYY. Unambiguous when only one reading is valid
-    (day > 12 forces DD/MM). When BOTH readings are valid (day <= 12 and
-    month <= 12) the date is ambiguous -> quarantine, never guess: returns
-    (None, True). Unparseable -> (None, False) is NOT returned; callers get
-    (None, True) only for ambiguity; unparseable raises nothing and returns
-    (None, False) meaning "not a date" -> caller quarantines as unparseable.
+    Explicit en_ZA DD/MM/YYYY (slash or dash, 1-2 digit lead, day-first).
+    Unambiguous when only one reading is valid (day > 12 forces DD/MM).
+    When BOTH readings are valid (day <= 12 and month <= 12) the date is
+    ambiguous -> quarantine, never guess: returns (None, True).
+
+    ISO year-first `YYYY-MM-DD` (4-digit lead, dash only) parses unambiguous:
+    lead-group width decides -- 4-digit lead = year-first ISO; 1-2 digit lead
+    stays day-first DD/MM slash-or-dash unchanged. Slash year-first
+    `2026/10/31` stays unparseable (excluded). Invalid calendar components
+    (month 13, day 31 in a 30-day month) -> unparseable, never guess.
+
+    Dot-dates parse day-first by locale, never MM.DD guessing:
+    `DD.MM.YYYY` unambiguous; year-less `DD.MM` takes the run-clock year
+    unless the month is current-or-adjacent (MM in {run_month-1, run_month,
+    run_month+1} mod 12) -> quarantine (None, True), never guess. The run
+    clock reads EXCEL_SMART_RUN_DATE (ISO) with default date.today().
+
+    Unparseable returns (None, False) meaning "not a date" -> caller
+    quarantines as unparseable; (None, True) is ambiguity only.
     """
     if raw is None:
         return None, False
@@ -339,6 +394,41 @@ def za_date(raw):
     if isinstance(raw, date):
         return raw.isoformat(), False
     text = str(raw).strip()
+    # ISO year-first, dash only, 4-digit lead: unambiguous year-first
+    iso_match = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", text)
+    if iso_match:
+        year, month, day = (int(iso_match.group(i)) for i in (1, 2, 3))
+        if not _valid_ymd(year, month, day):
+            return None, False  # invalid calendar -> unparseable, never guess
+        try:
+            return date(year, month, day).isoformat(), False
+        except ValueError:
+            return None, False
+    if re.match(r"^\d{4}/", text):
+        return None, False  # slash year-first excluded: unparseable, limit documented
+    # dot-dates: day-first by locale, never MM.DD guessing
+    dot_match = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})$", text)
+    if dot_match:
+        day, month, year = (int(dot_match.group(i)) for i in (1, 2, 3))
+        if not _valid_ymd(year, month, day):
+            return None, False
+        try:
+            return date(year, month, day).isoformat(), False
+        except ValueError:
+            return None, False
+    bare_match = re.match(r"^(\d{1,2})\.(\d{1,2})$", text)
+    if bare_match:
+        day, month = int(bare_match.group(1)), int(bare_match.group(2))
+        run = _run_clock_date()
+        if not _valid_ymd(run.year, month, day):
+            return None, False
+        adjacent = {(run.month - 1) % 12 or 12, run.month, run.month % 12 + 1}
+        if month in adjacent:
+            return None, True  # current-or-adjacent month -> never guess the year
+        try:
+            return date(run.year, month, day).isoformat(), False
+        except ValueError:
+            return None, False
     match = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$", text)
     if not match:
         return None, False
@@ -354,6 +444,37 @@ def za_date(raw):
         return date(year, second, first).isoformat(), False
     except ValueError:
         return None, False
+
+# --------------------------------------------------------------------------
+# shared normalization + Excel error literals (S1 parser hardening)
+# --------------------------------------------------------------------------
+
+ERROR_LITERALS = ("#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A")
+
+
+def error_literal(text):
+    """True when text is an Excel error literal, exact match after strip.
+
+    Closed seven (#NULL! #DIV/0! #VALUE! #REF! #NAME? #NUM! #N/A), exact
+    match after strip, case-sensitive: `#ref!` or bare `REF!` are NOT error
+    literals (closed gate, no over-match) and stay strings for their callers.
+    """
+    if text is None:
+        return False
+    return str(text).strip() in ERROR_LITERALS
+
+
+def norm_text(value):
+    """Single normalization for keys/fields: NBSP->space, whitespace collapse.
+
+    strip, casefold: the same normalization the parser keys compare after
+    (NBSP, whitespace collapse, case for text).
+    """
+    text = "" if value is None else str(value)
+    text = text.replace(NBSP, " ")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip().casefold()
+
 
 # --------------------------------------------------------------------------
 # originals-sacred write guard (inherited by every script via import)

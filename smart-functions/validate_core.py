@@ -22,6 +22,7 @@ from common import SafetyRefusal, cell_ref, classify_format
 
 DATE_QUARANTINE_REASONS = ("unparseable_date", "ambiguous_date")
 NUMBER_QUARANTINE_REASONS = ("unparseable_number", "unparseable_value")
+ERROR_QUARANTINE_REASONS = ("error_literal",)
 
 
 def sheet_tables(cur):
@@ -92,6 +93,20 @@ def check_quarantine_numbers(cur, findings, reasons):
     return len(rows)
 
 
+def check_quarantine_errors(cur, findings, reasons):
+    cur.execute("SELECT sheet, cell, raw, reason FROM quarantine WHERE reason IN (%s)"
+                % ",".join("?" for _ in reasons), reasons)
+    rows = cur.fetchall()
+    for sheet, cell, raw, reason in rows:
+        findings.append({
+            "check": "error_literals",
+            "sheet": sheet,
+            "cell": "%s!%s" % (sheet, cell),
+            "detail": "reason=%s raw=%r" % (reason, raw),
+        })
+    return len(rows)
+
+
 def check_missing_empty_headers(cur, slug, findings):
     cols = columns_of(cur, slug)
     sheet = original_sheet_name(cur, slug)
@@ -118,10 +133,12 @@ def validate_db(db_path):
             check_missing_empty_headers(cur, slug, findings)
         date_count = check_quarantine_dates(cur, findings, DATE_QUARANTINE_REASONS)
         number_count = check_quarantine_numbers(cur, findings, NUMBER_QUARANTINE_REASONS)
+        error_count = check_quarantine_errors(cur, findings, ERROR_QUARANTINE_REASONS)
         counts = {
             "duplicate_key_rows": sum(1 for f in findings if f["check"] == "duplicate_key_rows"),
             "unparseable_dates": date_count,
             "numeric_coercion_failures": number_count,
+            "error_literals": error_count,
             "missing_empty_headers": sum(1 for f in findings if f["check"] == "missing_empty_headers"),
         }
         return findings, counts
