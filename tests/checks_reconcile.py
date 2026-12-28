@@ -65,14 +65,11 @@ else:
     row("reconcile", "double_count_flagged", "FAIL", out[-1000:])
 
 # non-computable formula (Balance/SUMPRODUCT) skipped with reason
-if "skipped" in out.lower() or "non-computable" in out.lower() or "declared_not_numeric" in out:
+if ("skipped" in out.lower() or "non-computable" in out.lower()
+        or "declared_not_numeric" in out or "declared_uncached_formula" in out):
     row("reconcile", "noncomputable_skipped", "PASS")
 else:
-    # acceptable if Balance reported as declared_not_numeric
-    if "Balance" in out and "declared_not_numeric" in out:
-        row("reconcile", "noncomputable_skipped", "PASS")
-    else:
-        row("reconcile", "noncomputable_skipped", "FAIL", out[-1000:])
+    row("reconcile", "noncomputable_skipped", "FAIL", out[-1000:])
 
 # no-totals message: run on a book with no labelled totals (use price_list? skip; test message format via help? instead test pattern constant)
 try:

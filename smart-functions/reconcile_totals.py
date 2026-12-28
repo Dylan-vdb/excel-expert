@@ -260,11 +260,12 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
             cached_value = cached_row[j] if j < len(cached_row) else None
             col_slug = cols[j] if j < len(cols) else "col_%d" % (j + 1)
             declared_num = None
+            fallback = None
             if isinstance(raw, str) and str(raw).strip().startswith("="):
                 fallback = _sum_ref_fallback(cached_ws, raw, sheet_name, unresolved, formulas=formulas)
                 if fallback is not None:
                     declared_num = float(fallback)
-            elif _numeric(cached_value):
+            if declared_num is None and _numeric(cached_value):
                 declared_num = float(cached_value)
             computed = _sum_column(cur, slug, cols, table_rows, wb_rows,
                                    cached_rows, j, col_slug, excluded, base)
@@ -359,7 +360,7 @@ def _excluded_rows(cur, slug, cols, table_rows, declared, label_col, header_row)
     return excluded
 
 
-def _cell_cached_value(cached_ws, ref, formulas=None):
+def _cell_cached_value(cached_ws, ref, formulas=None, unresolved=None, sheet_name=None):
     import re
     m = re.match(r"([A-Za-z]+)(\d+)", ref.strip())
     if not m:
@@ -383,14 +384,16 @@ def _cell_cached_value(cached_ws, ref, formulas=None):
     if isinstance(value, (int, float)):
         return float(value)
     if isinstance(value, str) and value.strip().startswith("="):
-        return _eval_declared_formula(value, cached_ws, formulas)
-    return None
-    if isinstance(value, str) and value.strip().startswith("="):
-        return _eval_declared_formula(value, cached_ws, formulas)
+        return _eval_declared_formula(value, cached_ws, formulas, unresolved, sheet_name)
+    if isinstance(value, str):
+        from common import za_number
+        num = za_number(value)
+        if num is not None:
+            return float(num)
     return None
 
 
-def _eval_declared_formula(formula, cached_ws, formulas=None):
+def _eval_declared_formula(formula, cached_ws, formulas=None, unresolved=None, sheet_name=None):
     import re
     text = str(formula).strip()
     if not text.startswith("="):
@@ -447,9 +450,15 @@ def _eval_declared_formula(formula, cached_ws, formulas=None):
                                 sub += float(v)
                                 has = True
                             elif isinstance(v, str) and v.strip().startswith("="):
-                                cv = _eval_declared_formula(v, cached_ws, formulas)
+                                cv = _eval_declared_formula(v, cached_ws, formulas, unresolved, sheet_name)
                                 if cv is not None:
                                     sub += cv
+                                    has = True
+                            elif isinstance(v, str):
+                                from common import za_number
+                                num = za_number(v)
+                                if num is not None:
+                                    sub += float(num)
                                     has = True
             if not has:
                 return None
@@ -483,10 +492,35 @@ def _sum_ref_fallback(cached_ws, formula, sheet_name=None, unresolved=None, form
     (sheet!cell provenance + raw) into unresolved instead of being silently
     skipped from the totals sum.
     """
-    val = _eval_declared_formula(formula, cached_ws, formulas)
+    import re
+    # collect unresolved error literals from any SUM(range) in the formula
+    for m in re.finditer(r"SUM\s*\(\s*([A-Za-z]+\d+)\s*:\s*([A-Za-z]+\d+)\s*\)", str(formula), re.IGNORECASE):
+        s, e = m.group(1), m.group(2)
+        def _cn(letters):
+            n = 0
+            for ch in letters.upper():
+                n = n * 26 + (ord(ch) - 64)
+            return n
+        sm = re.match(r"([A-Za-z]+)(\d+)", s)
+        em = re.match(r"([A-Za-z]+)(\d+)", e)
+        c1, r1 = _cn(sm.group(1)), int(sm.group(2))
+        c2, r2 = _cn(em.group(1)), int(em.group(2))
+        r1, r2 = min(r1, r2), max(r1, r2)
+        c1, c2 = min(c1, c2), max(c1, c2)
+        from common import error_literal, evidence_from_reason
+        for row_no in range(r1, r2 + 1):
+            for col_no in range(c1, c2 + 1):
+                for r_idx, row_cells in enumerate(cached_ws.iter_rows(min_row=row_no, max_row=row_no), start=row_no):
+                    if col_no - 1 < len(row_cells):
+                        v = row_cells[col_no - 1].value
+                        if isinstance(v, str) and error_literal(v):
+                            where = "%s!%s" % (sheet_name or cached_ws.title, _cell_ref(row_no, col_no))
+                            if unresolved is not None and not any(u.get("cell") == where for u in unresolved):
+                                unresolved.append({"cell": where, "raw": str(v),
+                                                   "evidence": evidence_from_reason(where, "error_literal")})
+    val = _eval_declared_formula(formula, cached_ws, formulas, unresolved, sheet_name)
     if val is not None:
         return val
-    import re
     match = re.match(r"^=\s*SUM\s*\(\s*([A-Za-z]+\d+)\s*:\s*([A-Za-z]+\d+)\s*\)\s*$",
                      str(formula).strip(), re.IGNORECASE)
     if not match:
@@ -520,12 +554,7 @@ def _sum_ref_fallback(cached_ws, formula, sheet_name=None, unresolved=None, form
             number = value if isinstance(value, (int, float)) else za_number(value)
             if number is None:
                 if error_literal(value):
-                    ref = _cell_ref(row_no, c1 + offset)
-                    where = "%s!%s" % (sheet_name or cached_ws.title, ref)
-                    if unresolved is not None:
-                        ev = evidence_from_reason(where, "error_literal")
-                        unresolved.append({"cell": where, "raw": str(value),
-                                           "evidence": ev})
+                    pass  # already collected by the SUM-range scan above
                 continue  # refusal kept: never substitute, never guess 0
             total = (total or 0.0) + float(number)
     return total if total is not None else 0.0
