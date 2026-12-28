@@ -326,6 +326,183 @@ def write_register(path, rows):
     wb.close()
 
 
+# --------------------------------------------------------------------------
+# xl-012 S1: labelled calibration set (each ambiguous value -> expected outcome)
+# --------------------------------------------------------------------------
+# Run clock frozen in the labels; checks_evidence sets EXCEL_SMART_RUN_DATE.
+CALIBRATION_RUN_DATE = "2026-10-31"
+CALIBRATION_CASES = [
+    # (case, raw, expected_stored, expected_reason_code, expected_parse_ambiguous)
+    ("ambig_slash", "01/02/2026", None, "ambiguous_date", True),
+    ("ambig_dot_yearless", "10.11", None, "ambiguous_date", True),
+    ("unambig_dot_yearless", "15.02", "2026-02-15", None, False),
+    ("unambig_slash", "31/12/2025", "2025-12-31", None, False),
+    ("iso_dash", "2026-10-31", "2026-10-31", None, False),
+    ("iso_slash_unparseable", "2026/10/31", None, "unparseable_date", False),
+    ("invalid_calendar", "31/02/2026", None, "unparseable_date", False),
+    ("za_nbsp", za("12 500,00"), 12500.0, None, False),
+    ("za_rand", "R4 250,75", 4250.75, None, False),
+    ("za_parens", "(R 1\u00a0234,56)", -1234.56, None, False),
+    ("numeric_dot_decimal", "1\u00a0234.56", None, "unparseable_numeric", False),
+    ("bool_numeric_coercion", True, None, "numeric_coercion", False),
+    ("error_ref", "#REF!", None, "error_literal", False),
+    ("error_value", "#VALUE!", None, "error_literal", False),
+    ("error_div0", "#DIV/0!", None, "error_literal", False),
+    ("near_miss_error", "#ref!", "#ref!", None, False),
+    ("plain_text", "ZZ-Test note", "ZZ-Test note", None, False),
+    ("formula_verbatim", "=1+1", "=1+1", None, False),
+]
+
+
+def write_calibration(dest):
+    """Labelled ZZ-Test calibration workbook + JSON (every ambiguous value labelled)."""
+    path = dest / "ZZ-Test-calibration.xlsx"
+    wb = xlsxwriter.Workbook(str(path))
+    bold = wb.add_format({"bold": True})
+    ws = wb.add_worksheet("Calibration")
+    ws.write(0, 0, "Case", bold)
+    ws.write(0, 1, "Raw", bold)
+    labels = []
+    for idx, (case, raw, expected, reason, ambiguous) in enumerate(CALIBRATION_CASES):
+        row = idx + 1
+        ws.write(row, 0, case)
+        ws.write(row, 1, raw)
+        cell = "Calibration!B%d" % (row + 1)
+        check_passed = reason is None
+        labels.append({
+            "case": case,
+            "cell": cell,
+            "raw": raw,
+            "expected": {
+                "outcome": "stored" if check_passed else "quarantined",
+                "stored_value": expected,
+                "reason_code": reason,
+                "check_passed": check_passed,
+                "parse_ambiguous": ambiguous,
+                "evidence": {
+                    "source_cell": cell,
+                    "check_passed": check_passed,
+                    "parse_ambiguous": ambiguous,
+                    "reason_code": reason,
+                },
+            },
+        })
+    wb.close()
+    doc = {
+        "version": 1,
+        "run_date": CALIBRATION_RUN_DATE,
+        "source": "ZZ-Test-calibration.xlsx",
+        "sheet": "Calibration",
+        "cases": labels,
+    }
+    (dest / "ZZ-Test-calibration.json").write_text(
+        json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# xl-012 S2: seeded-error + clean formula-audit fixtures (with ground truth)
+# --------------------------------------------------------------------------
+# Every planted error is listed in PLANTED_AUDIT_ERRORS with its rule id and
+# exact provenance; checks_formula_audit.py asserts each one is caught and that
+# the clean book yields zero findings.
+PLANTED_AUDIT_ERRORS = [
+    ("FA001_HARDCODED_CONSTANT", "high", "Data!F2"),
+    ("FA002_FIXED_RANGE_VS_TABLE_GROWTH", "medium", "Checks!B2"),
+    ("FA003_SHORT_RANGE_AT_BOUNDARY", "high", "Checks!B3"),
+    ("FA004_CIRCULAR_REFERENCE", "critical", "Checks!B4"),
+    ("FA005_VOLATILE_FUNCTION", "high", "Checks!B6"),
+    ("FA005_VOLATILE_FUNCTION", "high", "Checks!B7"),
+    ("FA006_ERROR_LITERAL", "critical", "Data!D4"),
+    ("FA006_ERROR_LITERAL", "critical", "Data!D5"),
+    ("FA006_ERROR_LITERAL", "critical", "Data!D6"),
+    ("FA006_ERROR_LITERAL", "critical", "Checks!B11"),
+    ("FA007_ERROR_PROPAGATION_TARGET", "critical", "Checks!B2"),
+    ("FA007_ERROR_PROPAGATION_TARGET", "critical", "Checks!B3"),
+    ("FA007_ERROR_PROPAGATION_TARGET", "critical", "Checks!B8"),
+    ("FA007_ERROR_PROPAGATION_TARGET", "critical", "Checks!B9"),
+    ("FA008_FORMULA_CONSISTENCY_BREAK", "medium", "Data!E6"),
+    ("FA009_CROSS_WORKBOOK_LINK", "warning", "Checks!B10"),
+]
+
+
+def write_formula_clean(dest):
+    """Clean workbook: consistent formula column, headroom range, no errors."""
+    path = dest / "ZZ-Test-formula_clean.xlsx"
+    wb = xlsxwriter.Workbook(str(path))
+    bold = wb.add_format({"bold": True})
+    data = wb.add_worksheet("Data")
+    for col, text in enumerate(["Ref", "Qty", "Unit Price", "Amount"]):
+        data.write(0, col, text, bold)
+    for idx in range(4):
+        row = idx + 1
+        data.write(row, 0, "ZZ-Test R%d" % (idx + 1))
+        data.write_number(row, 1, 10 * (idx + 1))
+        data.write_number(row, 2, 2 + idx)
+        data.write_formula(row, 3, "=B%d*C%d" % (row + 1, row + 1))
+    checks = wb.add_worksheet("Checks")
+    checks.write(0, 0, "Check", bold)
+    checks.write(0, 1, "Value", bold)
+    checks.write(1, 0, "Total with headroom")
+    checks.write_formula(1, 1, "=SUM(Data!D2:D50)")
+    wb.close()
+
+
+def write_formula_seeded(dest):
+    """Seeded-error workbook: every planted rule in PLANTED_AUDIT_ERRORS."""
+    path = dest / "ZZ-Test-formula_seeded.xlsx"
+    wb = xlsxwriter.Workbook(str(path))
+    bold = wb.add_format({"bold": True})
+    data = wb.add_worksheet("Data")
+    for col, text in enumerate(["Ref", "Qty", "Unit Price", "Amount", "Adj",
+                                "Total Tax"]):
+        data.write(0, col, text, bold)
+    for idx in range(5):
+        row = idx + 1
+        excel_row = row + 1
+        data.write(row, 0, "ZZ-Test R%d" % excel_row)
+        data.write_number(row, 1, 10 * (idx + 1))
+        data.write_number(row, 2, 2 + idx)
+        if idx < 2:
+            data.write_formula(row, 3, "=B%d*C%d" % (excel_row, excel_row))
+        else:
+            data.write_string(row, 3, ["#REF!", "#DIV/0!", "#VALUE!"][idx - 2])
+        # consistent column except the final row (FA008)
+        sign = "-" if idx == 4 else "+"
+        data.write_formula(row, 4, "=B%d%sC%d" % (excel_row, sign, excel_row))
+    # hardcoded constant in a formula column (FA001)
+    data.write_formula(1, 5, "=D2+100")
+    checks = wb.add_worksheet("Checks")
+    checks.write(0, 0, "Check", bold)
+    checks.write(0, 1, "Value", bold)
+    planted = [
+        ("Fixed range at table end", "=SUM(Data!D2:D6)"),
+        ("Short range at boundary", "=SUM(Data!D2:D4)"),
+        ("Circular A", "=B5"),
+        ("Circular B", "=B4"),
+        ("Volatile OFFSET", "=OFFSET(Data!D2,0,0,5,1)"),
+        ("Volatile INDIRECT", '=INDIRECT("Data!D2")'),
+        ("Headroom ok", "=SUM(Data!D2:D50)"),
+        ("Direct error ref", "=Data!D4"),
+        ("External link", "='[ZZ-Test-external.xlsx]Sheet1'!A1"),
+        ("Formula error literal", '=IF(Data!D4="","",#REF!)'),
+    ]
+    for idx, (label, formula) in enumerate(planted, start=1):
+        checks.write(idx, 0, label)
+        checks.write_formula(idx, 1, formula)
+    wb.close()
+    doc = {
+        "version": 1,
+        "clean_workbook": "ZZ-Test-formula_clean.xlsx",
+        "seeded_workbook": "ZZ-Test-formula_seeded.xlsx",
+        "planted_errors": [
+            {"rule_id": rule, "severity": sev, "provenance": cell}
+            for rule, sev, cell in PLANTED_AUDIT_ERRORS
+        ],
+    }
+    (dest / "ZZ-Test-formula_seeded.json").write_text(
+        json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+
 def generate(dest):
     dest.mkdir(parents=True, exist_ok=True)
     for child in sorted(dest.iterdir()):
@@ -340,6 +517,9 @@ def generate(dest):
     build_hostile_book(dest / "ZZ-Test-broking_hostile.xlsx")
     write_register(dest / "ZZ-Test-register_vA.xlsx", REGISTER_A)
     write_register(dest / "ZZ-Test-register_vB.xlsx", REGISTER_B)
+    write_calibration(dest)
+    write_formula_clean(dest)
+    write_formula_seeded(dest)
     for child in sorted(dest.iterdir()):
         print("fixture", child.name)
 

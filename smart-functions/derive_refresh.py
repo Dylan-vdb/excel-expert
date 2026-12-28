@@ -9,6 +9,12 @@ asserts `out != source` and the source refuses when it is `.xlsm`/`.xlsb`
 workbooks). Fails closed: every gate refusal exits non-zero before the fresh
 copy is opened, so a refused run leaves `out` untouched.
 
+xl-012 S3 mutation gate: output is written atomically (temp + os.replace),
+identical inputs produce byte-identical outputs, the source hash is asserted
+unchanged AFTER the write (loud failure on mismatch), and `--dry-run` emits
+the full would-be-written plan as a structured JSON artifact (optionally saved
+with `--plan <path>`).
+
 view-spec.json schema v1:
     {"version": 1, "sheets": ["Income Statement"], "columns": {...}}
 - sheets: sheet names carried into the derived view, order preserved.
@@ -32,8 +38,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
-    IndexValidationError, SafetyRefusal, assert_writes_confined,
-    classify_format, load_index, open_workbook,
+    IndexValidationError, SafetyRefusal, assert_source_hash_unchanged,
+    assert_writes_confined, atomic_write_bytes, atomic_xlsxwriter,
+    classify_format, load_index, open_workbook, sha256_file,
 )
 
 SPEC_VERSION = 1
@@ -131,11 +138,14 @@ def copy_cell(ws_out, row, col, cell, date_fmt):
     ws_out.write(row, col, value)
 
 
-def derive(source, spec_path, out, index_path="absorbed-sheets.json"):
+def derive_plan(source, spec_path, out, index_path="absorbed-sheets.json",
+                dry_run=False, plan_path=None):
+    """Run all gates and produce the write plan (dry_run=True writes no output)."""
     source = Path(source)
     out = Path(out)
     spec = load_view_spec(spec_path)
     index = load_index_or_refuse(index_path)
+    hash_before = sha256_file(source)
     work, scratch = copy_then_work(source, index)
     try:
         try:
@@ -156,6 +166,7 @@ def derive(source, spec_path, out, index_path="absorbed-sheets.json"):
             # fails closed: every spec gate (unknown sheet, out-of-range column)
             # is validated before the fresh copy is opened, so a refused run
             # leaves out untouched
+            sheets_plan = []
             for sheet_name in spec["sheets"]:
                 ws = workbook[sheet_name]
                 total = ws.max_column if ws.max_column is not None else 0
@@ -164,38 +175,82 @@ def derive(source, spec_path, out, index_path="absorbed-sheets.json"):
                     raise SafetyRefusal(
                         "view spec column %d outside sheet %r (%d columns)"
                         % (max(chosen), sheet_name, total))
-            import xlsxwriter
-            out.parent.mkdir(parents=True, exist_ok=True)
-            book = xlsxwriter.Workbook(str(out))
-            date_fmt = book.add_format({"num_format": "yyyy-mm-dd"})
-            try:
-                for sheet_name in spec["sheets"]:
+                sheets_plan.append({
+                    "sheet": sheet_name,
+                    "columns": kept_columns(workbook, sheet_name, spec),
+                    "rows": ws.max_row or 0,
+                })
+
+            def build(book):
+                date_fmt = book.add_format({"num_format": "yyyy-mm-dd"})
+                for item in sheets_plan:
+                    sheet_name = item["sheet"]
                     ws = workbook[sheet_name]
                     ws_out = book.add_worksheet(sheet_name)
-                    cols = kept_columns(workbook, sheet_name, spec)
+                    cols = item["columns"]
                     position = {original: out_col for out_col, original in enumerate(cols)}
+                    cells_written = 0
+                    formulas_written = 0
                     for row, cells in enumerate(ws.iter_rows()):
                         for col, cell in enumerate(cells):
                             if col not in position:
                                 continue
                             copy_cell(ws_out, row, position[col], cell, date_fmt)
-            finally:
-                book.close()
+                            if cell.value is not None:
+                                cells_written += 1
+                                if cell.data_type == "f":
+                                    formulas_written += 1
+                    item["cells_written"] = cells_written
+                    item["formulas_written"] = formulas_written
+
+            write_plan = atomic_xlsxwriter(
+                out, build, source=source,
+                operation="derive_refresh:atomic_xlsxwriter(temp+os.replace)",
+                hash_before=hash_before, dry_run=dry_run)
         finally:
             workbook.close()
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
-    return out
+    assert_source_hash_unchanged(source, hash_before)
+    plan = {
+        "dry_run": dry_run,
+        "script": "derive_refresh",
+        "source": str(source),
+        "source_sha256": hash_before,
+        "view_spec": str(spec_path),
+        "sheets": sheets_plan,
+        "operations": [write_plan],
+        "source_hash_unchanged": True,
+    }
+    if dry_run and plan_path is not None:
+        data = (json.dumps(plan, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        artifact = atomic_write_bytes(
+            plan_path, data, source=source,
+            operation="derive_refresh:dry_run_plan(temp+os.replace)",
+            hash_before=hash_before, log=lambda _msg: None)
+        plan["plan_artifact"] = artifact
+    return plan
+
+
+def derive(source, spec_path, out, index_path="absorbed-sheets.json",
+           dry_run=False, plan_path=None):
+    plan = derive_plan(source, spec_path, out, index_path,
+                       dry_run=dry_run, plan_path=plan_path)
+    return plan if dry_run else Path(out)
 
 
 def run(args):
     try:
-        derive(args.source, args.view_spec, args.out, args.index)
+        plan = derive(args.source, args.view_spec, args.out, args.index,
+                      dry_run=args.dry_run, plan_path=args.plan)
     except SafetyRefusal as exc:
         print("derive_refresh refused: %s" % exc, file=sys.stderr)
         return 1
-    print("derived view refreshed into %s" % args.out)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2, sort_keys=True))
+    else:
+        print("derived view refreshed into %s" % args.out)
     return 0
 
 
@@ -206,6 +261,10 @@ def main(argv=None):
     parser.add_argument("out", help="fresh copy the derived view recomputes into")
     parser.add_argument("--index", default="absorbed-sheets.json",
                         help="index path for lock_state (default: absorbed-sheets.json)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="emit full would-be-written plan as structured JSON")
+    parser.add_argument("--plan", default=None,
+                        help="save the dry-run plan artifact to this path")
     parser.set_defaults(fn=run)
     args = parser.parse_args(argv)
     raise SystemExit(args.fn(args))

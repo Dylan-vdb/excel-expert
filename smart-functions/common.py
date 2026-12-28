@@ -464,6 +464,146 @@ def error_literal(text):
     return str(text).strip() in ERROR_LITERALS
 
 
+# --------------------------------------------------------------------------
+# evidence objects + closed reason-code taxonomy (xl-012 S1)
+# --------------------------------------------------------------------------
+# Confidence is code-derived evidence, never model-reported: every finding /
+# answer model carries this four-field object derived from deterministic checks.
+REASON_CODES = (
+    "unparseable_date",
+    "error_literal",
+    "ambiguous_date",
+    "numeric_coercion",
+    "unparseable_numeric",
+)
+EVIDENCE_FIELDS = ("source_cell", "check_passed", "parse_ambiguous", "reason_code")
+
+_DATE_LIKE = re.compile(r"\d{1,2}[-/]\d{1,2}[-/]\d{2,4}")
+
+
+def _date_like(text):
+    return bool(_DATE_LIKE.search(text))
+
+
+def _numeric_like(text):
+    """Numeric-shaped text (digits with locale markers dot/comma/NBSP/R).
+
+    Extended to parens-wrapped and R-inside-parens accounting shapes so an
+    unparseable accounting form quarantines unparseable_numeric (cell+raw+
+    reason) instead of sliding into tables as a string. Valid parens
+    negatives parse earlier via za_number; this gate catches only the shapes
+    za_number refused (malformed parens, dot-decimal inside parens, ...).
+    """
+    body = text.replace("\u00a0", "").replace(" ", "")
+    body = body.replace("(", "").replace(")", "")
+    if body.startswith("R"):
+        body = body[1:]
+    if not re.fullmatch(r"[+-]?[\d.,]+", body):
+        return False
+    return re.search(r"\d", body) is not None
+
+
+def coerce_cell(value):
+    """Coerce one cell -> (stored, reason_code|None) with locked taxonomy.
+
+    True numerics pass through; dates -> ISO; ZA text numerics parse; text
+    dates parse DD/MM with ambiguity quarantined (never guess); formulas
+    surface verbatim; anything unparseable quarantines with one of
+    REASON_CODES. Deterministic: no model, no float confidence.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, "numeric_coercion"
+    if isinstance(value, (int, float)):
+        return float(value), None
+    if isinstance(value, (datetime, date)):
+        iso = cell_iso(value)
+        if iso is None:
+            return None, "unparseable_date"
+        return iso, None
+    text = str(value)
+    if text.startswith("="):
+        return text, None  # formulas surface as formulas, never cached values
+    if not text.strip():
+        return None, None
+    number = za_number(text)
+    if number is not None:
+        return number, None
+    iso, ambiguous = za_date(text)
+    if ambiguous:
+        return None, "ambiguous_date"
+    if iso is not None:
+        return iso, None
+    if _date_like(text):
+        return None, "unparseable_date"
+    if _numeric_like(text):
+        return None, "unparseable_numeric"  # never guess a locale the core refuses
+    if error_literal(text):
+        return None, "error_literal"  # closed seven, any data cell any column
+    return text, None
+
+
+def evidence_object(source_cell=None, check_passed=False,
+                    parse_ambiguous=False, reason_code=None):
+    """Build the locked four-field evidence object from deterministic checks.
+
+    `source_cell` is an exact Sheet!A1 (or Sheet!A1:B2) provenance receipt;
+    `check_passed` is True when the deterministic check accepted the parse /
+    comparison; `parse_ambiguous` is True only when a locale/clock ambiguity
+    was detected; `reason_code` is None or one of REASON_CODES.
+    """
+    if reason_code is not None and reason_code not in REASON_CODES:
+        raise ValueError("reason_code %r not in locked taxonomy %s"
+                         % (reason_code, "|".join(REASON_CODES)))
+    if not isinstance(check_passed, bool) or not isinstance(parse_ambiguous, bool):
+        raise ValueError("evidence check_passed/parse_ambiguous must be bool")
+    if parse_ambiguous and reason_code != "ambiguous_date":
+        raise ValueError("parse_ambiguous requires reason_code ambiguous_date")
+    return {
+        "source_cell": source_cell,
+        "check_passed": check_passed,
+        "parse_ambiguous": parse_ambiguous,
+        "reason_code": reason_code,
+    }
+
+
+def coerce_evidence(value, source_cell=None):
+    """Deterministic (stored, evidence) pair for one cell value."""
+    stored, reason = coerce_cell(value)
+    return stored, evidence_object(
+        source_cell=source_cell,
+        check_passed=(reason is None),
+        parse_ambiguous=(reason == "ambiguous_date"),
+        reason_code=reason,
+    )
+
+
+def evidence_from_reason(source_cell, reason_code):
+    """Evidence for a quarantined/failed deterministic check."""
+    return evidence_object(
+        source_cell=source_cell,
+        check_passed=False,
+        parse_ambiguous=(reason_code == "ambiguous_date"),
+        reason_code=reason_code,
+    )
+
+
+def is_evidence(obj):
+    """True when obj is a well-formed locked evidence object."""
+    if not isinstance(obj, dict) or set(obj) != set(EVIDENCE_FIELDS):
+        return False
+    if not isinstance(obj["check_passed"], bool) or not isinstance(obj["parse_ambiguous"], bool):
+        return False
+    if obj["source_cell"] is not None and not isinstance(obj["source_cell"], str):
+        return False
+    if obj["reason_code"] is not None and obj["reason_code"] not in REASON_CODES:
+        return False
+    if obj["parse_ambiguous"] and obj["reason_code"] != "ambiguous_date":
+        return False
+    return True
+
+
 def norm_text(value):
     """Single normalization for keys/fields: NBSP->space, whitespace collapse.
 
@@ -506,6 +646,163 @@ def assert_writes_confined(targets, originals):
     if violations:
         raise SafetyRefusal("; ".join(violations))
     return None
+
+
+# --------------------------------------------------------------------------
+# xl-012 S3: atomic writes + mutation-point guard + source-hash assertion
+# --------------------------------------------------------------------------
+# XlsxWriter stamps dcterms:created with the wall clock by default; pinning the
+# created property gives byte-identical outputs for identical inputs. All
+# timestamps belong in metadata (manifest lines, db meta rows), never in output
+# bytes that idempotency compares.
+DETERMINISTIC_CREATED = datetime(2000, 1, 1)
+
+
+def mutation_guard(source, target, operation, hash_before=None, log=print):
+    """Report the write guard at the mutation point, one concise block.
+
+    Fields: source, target, operation, hash-before. Confines the target away
+    from the sacred source via assert_writes_confined before returning the
+    guard record; callers invoke this immediately before os.replace.
+    """
+    source = Path(source)
+    target = Path(target)
+    if hash_before is None:
+        hash_before = sha256_file(source)
+    assert_writes_confined([target], [source])
+    record = {
+        "source": str(source),
+        "target": str(target),
+        "operation": operation,
+        "hash_before": hash_before,
+    }
+    log("write-guard source=%s target=%s operation=%s hash-before=%s"
+        % (record["source"], record["target"], record["operation"],
+           record["hash_before"]))
+    return record
+
+
+def assert_source_hash_unchanged(source, hash_before):
+    """Loud failure when the source changed during a writing operation."""
+    after = sha256_file(source)
+    if after != hash_before:
+        raise SafetyRefusal(
+            "source hash changed during work (originals sacred): %s "
+            "before=%s after=%s" % (source, hash_before, after))
+    return after
+
+
+def temp_sibling(path, suffix=".tmp"):
+    """Create a fresh temp file beside `path` for atomic os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        dir=str(target.parent), prefix=target.name + ".", suffix=suffix,
+        delete=False)
+    handle.close()
+    return Path(handle.name)
+
+
+def atomic_write_bytes(target, data, source=None, operation="atomic_write",
+                       hash_before=None, dry_run=False, log=print):
+    """Write bytes via temp + os.replace; dry-run returns the full write plan."""
+    target = Path(target)
+    data = bytes(data)
+    plan = {
+        "source": str(source) if source is not None else None,
+        "target": str(target),
+        "operation": operation,
+        "hash_before": hash_before,
+        "output_bytes": len(data),
+        "output_sha256": hashlib.sha256(data).hexdigest(),
+        "applied": not dry_run,
+    }
+    if dry_run:
+        return plan
+    tmp = temp_sibling(target)
+    try:
+        with tmp.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        plan["guard"] = mutation_guard(source, target, operation,
+                                       hash_before=hash_before, log=log)
+        os.replace(str(tmp), str(target))
+        return plan
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_copy_file(src, target, source=None, operation="atomic_copy",
+                     hash_before=None, dry_run=False, log=print):
+    """Copy src -> target atomically (temp + os.replace); dry-run plans only."""
+    import shutil
+    target = Path(target)
+    output_sha = sha256_file(src)
+    plan = {
+        "source": str(source) if source is not None else str(src),
+        "target": str(target),
+        "operation": operation,
+        "hash_before": hash_before,
+        "output_bytes": Path(src).stat().st_size,
+        "output_sha256": output_sha,
+        "applied": not dry_run,
+    }
+    if dry_run:
+        return plan
+    tmp = temp_sibling(target)
+    try:
+        shutil.copyfile(str(src), str(tmp))
+        with tmp.open("r+b") as handle:
+            os.fsync(handle.fileno())
+        plan["guard"] = mutation_guard(source, target, operation,
+                                       hash_before=hash_before, log=log)
+        os.replace(str(tmp), str(target))
+        return plan
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_xlsxwriter(target, builder, source=None, operation="atomic_xlsxwriter",
+                      hash_before=None, dry_run=False, log=print):
+    """Build an xlsx via XlsxWriter into a temp file, then os.replace.
+
+    `builder(book)` populates the workbook; deterministic created property
+    keeps output bytes stable for identical inputs. dry_run builds the exact
+    would-be-written bytes in a temp file, computes their hash/size, deletes
+    the temp file and returns the full write plan without touching `target`.
+    """
+    import xlsxwriter
+    target = Path(target)
+    tmp = temp_sibling(target)
+    try:
+        book = xlsxwriter.Workbook(str(tmp))
+        book.set_properties({"created": DETERMINISTIC_CREATED})
+        try:
+            builder(book)
+        finally:
+            book.close()
+        plan = {
+            "source": str(source) if source is not None else None,
+            "target": str(target),
+            "operation": operation,
+            "hash_before": hash_before,
+            "output_bytes": tmp.stat().st_size,
+            "output_sha256": sha256_file(tmp),
+            "applied": not dry_run,
+        }
+        if dry_run:
+            tmp.unlink(missing_ok=True)
+            return plan
+        plan["guard"] = mutation_guard(source, target, operation,
+                                       hash_before=hash_before, log=log)
+        os.replace(str(tmp), str(target))
+        return plan
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 # --------------------------------------------------------------------------
