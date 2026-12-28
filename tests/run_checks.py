@@ -50,6 +50,10 @@ LANE_CHECKS = [
     ("dupes", "tests/checks_dupes.py"),
     ("rowdiff", "tests/checks_rowdiff.py"),
     ("qa", "tests/checks_qa.py"),
+    ("qa_readonly", "tests/checks_qa_readonly.py"),
+    ("reconcile", "tests/checks_reconcile.py"),
+    ("index", "tests/checks_index.py"),
+    ("ergonomics", "tests/checks_ergonomics.py"),
 ]
 
 ROWS = []
