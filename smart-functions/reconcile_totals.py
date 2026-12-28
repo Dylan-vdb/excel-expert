@@ -16,6 +16,7 @@ verbatim formula text. Declared totals read their cached values the same way
 """
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from datetime import date, datetime
@@ -108,6 +109,81 @@ def run(args):
         if not lines:
             print("reconcile_totals: no declared totals found; probed label patterns: %s"
                   % ", ".join(TOTAL_LABEL_PATTERNS))
+        # --totals spec path: reconcile declared totals from an explicit spec
+        if getattr(args, "totals", None):
+            try:
+                spec = json.loads(Path(args.totals).read_text(encoding="utf-8"))
+            except Exception as exc:
+                print("reconcile_totals: bad --totals spec: %s" % exc)
+                spec = []
+            for item in (spec if isinstance(spec, list) else []):
+                sheet_name = item.get("sheet")
+                cell = item.get("cell")
+                src_range = item.get("expected_source_range")
+                ws = workbook[sheet_name] if sheet_name in workbook.sheetnames else None
+                if ws is None:
+                    print("reconcile %s!%s declared=n/a computed=n/a delta=n/a (sheet not found)" % (sheet_name, cell))
+                    continue
+                # declared value
+                m = re.match(r"([A-Za-z]+)(\d+)", cell)
+                if not m:
+                    continue
+                col, row = m.group(1), int(m.group(2))
+                colnum = 0
+                for ch in col.upper():
+                    colnum = colnum * 26 + (ord(ch) - 64)
+                cached_ws = cached_wb[sheet_name]
+                declared_num = None
+                raw = ws.cell(row=row, column=colnum).value
+                cached_value = cached_ws.cell(row=row, column=colnum).value
+                if _numeric(cached_value):
+                    declared_num = float(cached_value)
+                elif isinstance(raw, str) and raw.strip().startswith("="):
+                    declared_num = _eval_declared_formula(raw, cached_ws)
+                # computed from expected_source_range
+                computed = None
+                if src_range and "!" in src_range:
+                    s_sheet, s_ref = src_range.split("!", 1)
+                    if s_sheet in workbook.sheetnames:
+                        box = parse_ref if False else None
+                        import re as _re
+                        mm = _re.fullmatch(r"([A-Za-z]+)(\d+)(?::([A-Za-z]+)(\d+))?", s_ref.strip())
+                        if mm:
+                            c1 = _colnum(mm.group(1)); r1 = int(mm.group(2))
+                            c2 = _colnum(mm.group(3)) if mm.group(3) else c1
+                            r2 = int(mm.group(4)) if mm.group(4) else r1
+                            c1, c2 = min(c1, c2), max(c1, c2)
+                            r1, r2 = min(r1, r2), max(r1, r2)
+                            slug = slug_for_sheet(cur, s_sheet)
+                            if slug:
+                                cur.execute('PRAGMA table_info("%s")' % slug)
+                                cols = [r[1] for r in cur.fetchall()]
+                                cur.execute('SELECT rowid, * FROM "%s"' % slug)
+                                trows = cur.fetchall()
+                                # sum column c1 over rows r1..r2 (approx)
+                                total = 0.0
+                                has = False
+                                for tr in trows:
+                                    rid = tr[0]
+                                    wrow = header_row_for(cur, s_sheet) + rid
+                                    if wrow < r1 or wrow > r2:
+                                        continue
+                                    idx = c1  # 1-based col -> index in row
+                                    if idx < len(tr):
+                                        v = tr[idx]
+                                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                                            total += float(v); has = True
+                                if has:
+                                    computed = total
+                provenance = "%s!%s" % (sheet_name, cell)
+                if declared_num is None:
+                    print("reconcile %s declared=n/a computed=%s (declared_not_numeric)" % (provenance, _fmt(computed)))
+                else:
+                    delta = declared_num - (computed if computed is not None else 0.0)
+                    ok = abs(delta) <= float(args.tolerance) if computed is not None else False
+                    print("reconcile %s declared=%s computed=%s delta=%s tolerance=%s %s"
+                          % (provenance, _fmt(declared_num), _fmt(computed), _fmt(delta),
+                             _fmt(args.tolerance), "ok" if ok else "MISMATCH"))
         for line in lines:
             print(line)
         for entry in unresolved:
@@ -144,6 +220,12 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
     base = header_row + 1  # first data row; never the header row itself
     wb_rows = list(worksheet.iter_rows(min_row=base, values_only=True))
     cached_rows = list(cached_ws.iter_rows(min_row=base, values_only=True))
+    # map of cell ref -> formula string from the (non-cached) workbook
+    formulas = {}
+    for r in worksheet.iter_rows():
+        for cell in r:
+            if cell is not None and isinstance(cell.value, str) and cell.value.strip().startswith("="):
+                formulas[cell.coordinate] = cell.value
     # declared-total rows: the Total label may sit in ANY cell of the row
     declared = {}  # workbook row -> (label cols, cells)
     for r_idx, row in enumerate(wb_rows):
@@ -178,12 +260,12 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
             cached_value = cached_row[j] if j < len(cached_row) else None
             col_slug = cols[j] if j < len(cols) else "col_%d" % (j + 1)
             declared_num = None
-            if _numeric(cached_value):
-                declared_num = float(cached_value)
             if isinstance(raw, str) and str(raw).strip().startswith("="):
-                fallback = _sum_ref_fallback(cached_ws, raw, sheet_name, unresolved)
+                fallback = _sum_ref_fallback(cached_ws, raw, sheet_name, unresolved, formulas=formulas)
                 if fallback is not None:
                     declared_num = float(fallback)
+            elif _numeric(cached_value):
+                declared_num = float(cached_value)
             computed = _sum_column(cur, slug, cols, table_rows, wb_rows,
                                    cached_rows, j, col_slug, excluded, base)
             provenance = "%s!%s" % (sheet_name, _cell_ref(row_no, j + 1))
@@ -277,7 +359,118 @@ def _excluded_rows(cur, slug, cols, table_rows, declared, label_col, header_row)
     return excluded
 
 
-def _sum_ref_fallback(cached_ws, formula, sheet_name=None, unresolved=None):
+def _cell_cached_value(cached_ws, ref, formulas=None):
+    import re
+    m = re.match(r"([A-Za-z]+)(\d+)", ref.strip())
+    if not m:
+        return None
+    col = m.group(1)
+    row = int(m.group(2))
+    colnum = 0
+    for ch in col.upper():
+        colnum = colnum * 26 + (ord(ch) - 64)
+    value = None
+    for r_idx, row_cells in enumerate(cached_ws.iter_rows(min_row=row, max_row=row), start=row):
+        if colnum - 1 < len(row_cells):
+            value = row_cells[colnum - 1].value
+    # if a formula is recorded for this cell, prefer computing it (cached-value-blind)
+    if formulas and ref in formulas:
+        cv = _eval_declared_formula(formulas[ref], cached_ws, formulas)
+        if cv is not None:
+            return cv
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip().startswith("="):
+        return _eval_declared_formula(value, cached_ws, formulas)
+    return None
+    if isinstance(value, str) and value.strip().startswith("="):
+        return _eval_declared_formula(value, cached_ws, formulas)
+    return None
+
+
+def _eval_declared_formula(formula, cached_ws, formulas=None):
+    import re
+    text = str(formula).strip()
+    if not text.startswith("="):
+        return None
+    low = text.lower()
+    if "sumproduct" in low or "sumif" in low or "sumifs" in low:
+        return None
+    body = text[1:].strip()
+    # reject any function call other than SUM(range)
+    if re.search(r"[a-zA-Z_]+\s*\(", body.replace("SUM", "sum", 1) if False else body):
+        # allow only SUM( range )
+        cleaned = re.sub(r"SUM\s*\(\s*[A-Za-z]+\d+\s*:\s*[A-Za-z]+\d+\s*\)", "", body, flags=re.IGNORECASE)
+        if "(" in cleaned or ")" in cleaned:
+            return None
+    tokens = re.findall(r"(SUM\s*\(\s*[A-Za-z]+\d+\s*:\s*[A-Za-z]+\d+\s*\)|[A-Za-z]+\d+|[+-])",
+                        body, re.IGNORECASE)
+    if not tokens:
+        return None
+    total = None
+    op = "+"
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("+", "-"):
+            op = tok
+            i += 1
+            continue
+        if tok.upper().startswith("SUM"):
+            m = re.search(r"SUM\s*\(\s*([A-Za-z]+\d+)\s*:\s*([A-Za-z]+\d+)\s*\)", tok, re.IGNORECASE)
+            if not m:
+                return None
+            s, e = m.group(1), m.group(2)
+            def colnum(letters):
+                n = 0
+                for ch in letters.upper():
+                    n = n * 26 + (ord(ch) - 64)
+                return n
+            sm = re.match(r"([A-Za-z]+)(\d+)", s)
+            em = re.match(r"([A-Za-z]+)(\d+)", e)
+            c1, r1 = colnum(sm.group(1)), int(sm.group(2))
+            c2, r2 = colnum(em.group(1)), int(em.group(2))
+            r1, r2 = min(r1, r2), max(r1, r2)
+            c1, c2 = min(c1, c2), max(c1, c2)
+            sub = 0.0
+            has = False
+            for row_no in range(r1, r2 + 1):
+                for col_no in range(c1, c2 + 1):
+                    for r_idx, row_cells in enumerate(cached_ws.iter_rows(min_row=row_no, max_row=row_no), start=row_no):
+                        if col_no - 1 < len(row_cells):
+                            v = row_cells[col_no - 1].value
+                            if isinstance(v, bool):
+                                continue
+                            if isinstance(v, (int, float)):
+                                sub += float(v)
+                                has = True
+                            elif isinstance(v, str) and v.strip().startswith("="):
+                                cv = _eval_declared_formula(v, cached_ws, formulas)
+                                if cv is not None:
+                                    sub += cv
+                                    has = True
+            if not has:
+                return None
+            val = sub
+        else:
+            val = _cell_cached_value(cached_ws, tok, formulas)
+            if val is None:
+                return None
+        if total is None:
+            total = val
+        else:
+            if op == "+":
+                total = total + val
+            else:
+                total = total - val
+        op = "+"
+        i += 1
+    return total
+
+
+def _sum_ref_fallback(cached_ws, formula, sheet_name=None, unresolved=None, formulas=None):
     """Recompute a declared =SUM(range) from cached workbook values.
 
     XlsxWriter fixtures (and uncached saves) carry placeholder cached 0, so a
@@ -290,6 +483,9 @@ def _sum_ref_fallback(cached_ws, formula, sheet_name=None, unresolved=None):
     (sheet!cell provenance + raw) into unresolved instead of being silently
     skipped from the totals sum.
     """
+    val = _eval_declared_formula(formula, cached_ws, formulas)
+    if val is not None:
+        return val
     import re
     match = re.match(r"^=\s*SUM\s*\(\s*([A-Za-z]+\d+)\s*:\s*([A-Za-z]+\d+)\s*\)\s*$",
                      str(formula).strip(), re.IGNORECASE)
@@ -333,6 +529,13 @@ def _sum_ref_fallback(cached_ws, formula, sheet_name=None, unresolved=None):
                 continue  # refusal kept: never substitute, never guess 0
             total = (total or 0.0) + float(number)
     return total if total is not None else 0.0
+
+
+def _colnum(letters):
+    n = 0
+    for ch in letters.upper():
+        n = n * 26 + (ord(ch) - 64)
+    return n
 
 
 def _cell_ref(row, col):

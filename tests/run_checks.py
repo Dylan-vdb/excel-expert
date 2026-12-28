@@ -39,6 +39,7 @@ EXPECTED_FIXTURES = [
     "ZZ-Test-formula_clean.xlsx",
     "ZZ-Test-formula_seeded.xlsx",
     "ZZ-Test-formula_seeded.json",
+    "ZZ-Test-reconcile.xlsx",
 ]
 LANE_CHECKS = [
     ("evidence", "tests/checks_evidence.py"),

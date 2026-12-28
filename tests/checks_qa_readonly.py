@@ -42,13 +42,40 @@ if code == 0 and "hidden=" in out and "protected=" in out:
 else:
     row("qa_readonly", "structural_sheets_flags", "FAIL", out[-1000:])
 
-# aggregation over a range reports skipped text cells? at least returns a result
-code, out = run_script([str(SCRIPTS / "qa_readonly.py"), str(book), "sum", "Sheet1!A1:D5"])
-# may be unanswerable if Sheet1 absent; accept any non-crash exit 0 or 2
-if code in (0, 2):
-    row("qa_readonly", "agg_invocation", "PASS")
+# aggregation: build a workbook with a text cell in the summed range
+import openpyxl
+agg_dir = ROOT / "state" / "agg_check"
+agg_dir.mkdir(parents=True, exist_ok=True)
+agg_book = agg_dir / "ZZ-Test-agg.xlsx"
+wb = openpyxl.Workbook()
+ws = wb.active
+ws.title = "Sheet1"
+ws.append(["A", "B", "C", "D"])
+ws.append([1, 2, 3, 4])
+ws.append([5, "text", 7, 8])
+ws.append([9, 10, 11, 12])
+wb.save(agg_book)
+
+code, out = run_script([str(SCRIPTS / "qa_readonly.py"), str(agg_book), "sum Sheet1!A2:D4"])
+if code != 0:
+    row("qa_readonly", "agg_sum_exit", "FAIL", out[-1000:])
 else:
-    row("qa_readonly", "agg_invocation", "FAIL", out[-1000:])
+    row("qa_readonly", "agg_sum_exit", "PASS")
+# receipt must be present
+if "Sheet1!A2:D4" in out:
+    row("qa_readonly", "agg_receipt", "PASS")
+else:
+    row("qa_readonly", "agg_receipt", "FAIL", out[-1000:])
+# numeric total: 1+2+3+4+5+7+8+9+10+11+12 = 72 (text skipped)
+if "72" in out:
+    row("qa_readonly", "agg_total", "PASS")
+else:
+    row("qa_readonly", "agg_total", "FAIL", out[-1000:])
+# skipped text cell reported
+if "skipped text cell" in out.lower() or "skipped" in out.lower():
+    row("qa_readonly", "agg_skipped_text", "PASS")
+else:
+    row("qa_readonly", "agg_skipped_text", "FAIL", out[-1000:])
 
 # macros command works
 code, out = run_script([str(SCRIPTS / "qa_readonly.py"), str(book), "macros"])
