@@ -139,38 +139,51 @@ def _rename_like(baseline_name, live_name):
 
 def diff_headers(baseline_headers, live):
     baseline = list(baseline_headers)
+    live = list(live)
     lines = []
     renamed = []
-    paired = set()
-
-    for i in range(min(len(baseline), len(live))):
-        b, l = baseline[i], live[i]
-        if b == l:
-            continue
-        if l not in baseline and b not in live and _rename_like(b, l):
-            renamed.append((b, l, i + 1))
-            paired.add((b, i + 1))
-            paired.add((l, i + 1))
-
+    # name-first matching: a column present in both is matched by name
+    common = [n for n in baseline if n in live]
     removed = []
     for i, b in enumerate(baseline):
-        if b in live or (b, i + 1) in paired:
+        if b in common:
             continue
         removed.append((b, i + 1))
     added = []
     for j, l in enumerate(live):
-        if l in baseline or (l, j + 1) in paired:
+        if l in common:
             continue
         added.append((l, j + 1))
 
     shifted = []
-    for name in baseline:
-        if name not in live:
-            continue
+    for name in common:
         bi = baseline.index(name)
         li = live.index(name)
         if bi != li:
             shifted.append((name, bi + 1, li + 1))
+
+    # positional rename heuristic for columns that are genuinely added+removed
+    # but recognisably the same column (kept as a secondary pass)
+    removed_names = [r[0] for r in removed]
+    added_names = [a[0] for a in added]
+    paired_removed = set()
+    paired_added = set()
+    for i, b in enumerate(removed_names):
+        for j, l in enumerate(added_names):
+            if j in paired_added:
+                continue
+            # position proximity: try same index in removed/added order
+            if _rename_like(b, l):
+                # find original positions
+                bpos = removed[i][1]
+                lpos = added[j][1]
+                renamed.append((b, l, bpos))
+                paired_removed.add(i)
+                paired_added.add(j)
+                break
+    # drop paired from removed/added
+    removed = [r for idx, r in enumerate(removed) if idx not in paired_removed]
+    added = [a for idx, a in enumerate(added) if idx not in paired_added]
 
     for b, l, pos in renamed:
         lines.append("renamed: col %d %r -> %r" % (pos, b, l))

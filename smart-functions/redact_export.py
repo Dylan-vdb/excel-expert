@@ -132,7 +132,7 @@ def redact(workbook, out, pii_map_path, index_path,
            dry_run=False, plan_path=None, log_out=None):
     workbook = Path(workbook)
     out = Path(out)
-    salt = salt_from_env()
+    salt = {"value": None}
     rules = load_pii_map(pii_map_path)
     try:
         index = load_index(index_path)
@@ -166,6 +166,8 @@ def redact(workbook, out, pii_map_path, index_path,
                     actions = column_actions(sheet_name, headers, rules, classified)
                     dropped = sorted(col for col, act in actions.items() if act == DROP)
                     hashed = sorted(col for col, act in actions.items() if act == HASH)
+                    if hashed and salt["value"] is None:
+                        salt["value"] = salt_from_env()
                     for col in dropped:
                         log.append("dropped column %s!%s"
                                    % (sheet_name, headers[col] if col < len(headers) else ""))
@@ -186,7 +188,7 @@ def redact(workbook, out, pii_map_path, index_path,
                                 if cell.data_type == "f":
                                     ws_out.write_formula(row, out_col, cell.value)
                                 else:
-                                    ws_out.write(row, out_col, hash_value(cell.value, salt))
+                                    ws_out.write(row, out_col, hash_value(cell.value, salt["value"]))
                                 continue
                             copy_cell(ws_out, row, out_col, cell, date_fmt)
 

@@ -45,11 +45,16 @@ def columns_of(cur, slug):
     return [row[1] for row in cur.fetchall()]
 
 
-def check_duplicate_key_rows(cur, slug, findings):
+def check_duplicate_key_rows(cur, slug, findings, key=None):
     cols = columns_of(cur, slug)
     if not cols:
         return
-    key = cols[0]
+    if key is None and len(cols) > 8:
+        return  # default off for wide sheets unless --key names the key
+    if key is None:
+        key = cols[0]
+    if key not in cols:
+        return
     cur.execute('SELECT "%s", rowid FROM "%s" WHERE "%s" IS NOT NULL '
                 'ORDER BY rowid' % (key, slug, key))
     seen = {}
@@ -111,7 +116,7 @@ def check_missing_empty_headers(cur, slug, findings):
             })
 
 
-def validate_db(db_path):
+def validate_db(db_path, key=None):
     conn = sqlite3.connect(str(db_path))
     try:
         cur = conn.cursor()
@@ -120,7 +125,7 @@ def validate_db(db_path):
             raise SafetyRefusal("db lacks _sheet_names metadata: %s" % db_path)
         findings = []
         for slug in sheet_tables(cur):
-            check_duplicate_key_rows(cur, slug, findings)
+            check_duplicate_key_rows(cur, slug, findings, key=key)
             check_missing_empty_headers(cur, slug, findings)
         date_count = check_quarantine_dates(cur, findings, DATE_QUARANTINE_REASONS)
         number_count = check_quarantine_numbers(cur, findings, NUMBER_QUARANTINE_REASONS)
@@ -150,7 +155,7 @@ def run(args):
                 "metadata-only inventory, not validated: %s" % target)
         db_path = _scratch_extract(target)
     try:
-        findings, counts = validate_db(db_path)
+        findings, counts = validate_db(db_path, key=getattr(args, "key", None))
     finally:
         if db_path != target:
             try:
@@ -195,6 +200,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="validate_core")
     parser.add_argument("target", help="sqlite db or workbook")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--key", default=None,
+                        help="column name to use as duplicate key")
     parser.set_defaults(fn=run)
     args = parser.parse_args(argv)
     try:

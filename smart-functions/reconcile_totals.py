@@ -54,7 +54,11 @@ def _numeric(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _total_label(value):
+TOTAL_LABEL_PATTERNS = ("total", "subtotal", "net profit", "gross profit",
+                        "balance", "closing")
+
+
+def _total_label(value, patterns=TOTAL_LABEL_PATTERNS):
     """True when a cell reads as a declared-total label (Total row/cell)."""
     if value is None:
         return False
@@ -63,7 +67,7 @@ def _total_label(value):
     if isinstance(value, (datetime, date)):
         return False
     text = str(value).strip().lower()
-    return "total" in text
+    return any(p in text for p in patterns)
 
 
 def run(args):
@@ -101,6 +105,9 @@ def run(args):
             reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols,
                             width, sheet_name, tolerance, header_row,
                             unresolved=unresolved, evidence_out=evidence)
+        if not lines:
+            print("reconcile_totals: no declared totals found; probed label patterns: %s"
+                  % ", ".join(TOTAL_LABEL_PATTERNS))
         for line in lines:
             print(line)
         for entry in unresolved:
@@ -388,9 +395,11 @@ def _fmt(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="reconcile_totals")
-    parser.add_argument("db")
-    parser.add_argument("workbook")
+    parser.add_argument("db", help="extracted sqlite db path")
+    parser.add_argument("workbook", help="workbook to reconcile")
     parser.add_argument("--tolerance", type=float, default=0.01)
+    parser.add_argument("--totals", default=None,
+                        help="optional totals spec JSON (list of {sheet,cell,expected_source_range})")
     parser.add_argument("--json", action="store_true",
                         help="pipeline output: unresolved error literals as JSON")
     parser.set_defaults(fn=run)

@@ -166,7 +166,7 @@ def _ensure_quarantine_evidence_column(cur):
         pass
 
 
-def extract_workbook(path, db_path, log=print):
+def extract_workbook(path, db_path, log=print, skip_hidden=False):
     """Extract one workbook into db_path; returns (sheets_written, quarantines)."""
     path = Path(path)
     token = classify_format(path)
@@ -198,12 +198,17 @@ def extract_workbook(path, db_path, log=print):
                             % ",".join("?" for _ in own), own)
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS _sheet_names ("
-                " sheet_slug TEXT PRIMARY KEY, sheet TEXT, header_row INTEGER)")
+                " sheet_slug TEXT PRIMARY KEY, sheet TEXT, header_row INTEGER, "
+                "visibility TEXT, protected INTEGER)")
             _ensure_header_column(cur)
+            _ensure_sheet_visibility_columns(cur)
             _ensure_quarantine_evidence_column(cur)
             slugs = {}
             total_q = 0
             for worksheet in workbook.worksheets:
+                if skip_hidden and getattr(worksheet, "sheet_state", "visible") != "visible":
+                    log("sheet %r skipped: hidden (--skip-hidden)" % worksheet.title)
+                    continue
                 sheet_name = worksheet.title
                 if _is_pivot_cache_sheet(worksheet):
                     log("sheet %r skipped: pivot/cache (cache_only); extract the "
@@ -239,9 +244,12 @@ def extract_workbook(path, db_path, log=print):
                     slug = "%s_%d" % (base, n)
                     n += 1
                 slugs[sheet_name] = slug
+                hidden = getattr(worksheet, "sheet_state", "visible") != "visible"
+                protected = bool(getattr(worksheet, "protection", None) and getattr(worksheet.protection, "sheet", False))
+                visibility = "hidden" if hidden else "visible"
                 cur.execute("INSERT OR REPLACE INTO _sheet_names "
-                            "(sheet_slug, sheet, header_row) VALUES (?,?,?)",
-                            (slug, sheet_name, header_idx + 1))
+                            "(sheet_slug, sheet, header_row, visibility, protected) VALUES (?,?,?,?,?)",
+                            (slug, sheet_name, header_idx + 1, visibility, 1 if protected else 0))
                 col_defs = ", ".join('"%s"' % c for c in cols)
                 cur.execute('DROP TABLE IF EXISTS "%s"' % slug)
                 cur.execute('CREATE TABLE "%s" (%s)' % (slug, col_defs))
@@ -331,6 +339,15 @@ def _ensure_header_column(cur):
         pass
 
 
+def _ensure_sheet_visibility_columns(cur):
+    """Legacy dbs: add visibility/protected columns to _sheet_names if missing."""
+    for col, ddl in (("visibility", "TEXT"), ("protected", "INTEGER")):
+        try:
+            cur.execute("ALTER TABLE _sheet_names ADD COLUMN %s %s" % (col, ddl))
+        except sqlite3.OperationalError:
+            pass
+
+
 def _table_exists(cur, slug):
     cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (slug,))
     return cur.fetchone() is not None
@@ -354,14 +371,17 @@ def run(args):
         " sheet TEXT, cell TEXT, raw TEXT, reason TEXT, evidence TEXT)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS _sheet_names ("
-        " sheet_slug TEXT PRIMARY KEY, sheet TEXT, header_row INTEGER)")
+        " sheet_slug TEXT PRIMARY KEY, sheet TEXT, header_row INTEGER, "
+        "visibility TEXT, protected INTEGER)")
     _ensure_quarantine_evidence_column(conn.cursor())
+    _ensure_sheet_visibility_columns(conn.cursor())
     conn.commit()
     conn.close()
     total_sheets = 0
     total_q = 0
+    skip_hidden = getattr(args, "skip_hidden", False)
     for path in workbooks:
-        sheets, q = extract_workbook(path, db)
+        sheets, q = extract_workbook(path, db, skip_hidden=skip_hidden)
         total_sheets += sheets
         total_q += q
     print("extracted %d sheet(s) from %d workbook(s) into %s; %d quarantined"
@@ -371,8 +391,10 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="extract_to_db")
-    parser.add_argument("workbooks", nargs="+")
+    parser.add_argument("workbooks", nargs="+", help="workbook paths to extract")
     parser.add_argument("--db", default="state/absorbed.sqlite")
+    parser.add_argument("--skip-hidden", action="store_true",
+                        help="skip hidden sheets (default: extract all, marked)")
     parser.set_defaults(fn=run)
     args = parser.parse_args(argv)
     try:

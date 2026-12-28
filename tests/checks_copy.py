@@ -302,17 +302,31 @@ def check_redact_export_contract10():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         out = tmp / "shareable.xlsx"
-        proc = run(["smart-functions/redact_export.py", str(source), "--out", str(out)],
-                   env=clean_env)
+        # hashing map without salt must still refuse
+        pii_hash = {"version": 1, "columns": {"TB!Account": "identifier"}}
+        map_hash = tmp / "pii_hash.json"
+        map_hash.write_text(json.dumps(pii_hash), encoding="utf-8")
+        proc = run(["smart-functions/redact_export.py", str(source), "--out", str(out),
+                    "--pii-map", str(map_hash)], env=clean_env)
         if proc.returncode == 0:
             return row("check_redact_export_contract10", False,
-                       "salt-unset run exited 0")
+                       "salt-unset hashing run exited 0")
         if "EXCEL_REDACT_SALT" not in (proc.stdout + proc.stderr):
             return row("check_redact_export_contract10", False,
                        "refusal does not name EXCEL_REDACT_SALT")
         if out.exists():
             return row("check_redact_export_contract10", False,
                        "refused run wrote the shareable copy")
+        # drop-only without salt must succeed
+        pii_drop = {"version": 1, "columns": {"TB!Date": "popia_restricted"}}
+        map_drop = tmp / "pii_drop.json"
+        map_drop.write_text(json.dumps(pii_drop), encoding="utf-8")
+        out_drop = tmp / "shareable_drop.xlsx"
+        proc = run(["smart-functions/redact_export.py", str(source), "--out", str(out_drop),
+                    "--pii-map", str(map_drop)], env=clean_env)
+        if proc.returncode != 0:
+            return row("check_redact_export_contract10", False,
+                       "drop-only salt-unset run failed: %s" % (proc.stderr[-200:],))
         salted = dict(clean_env)
         salted["EXCEL_REDACT_SALT"] = "fixture-salt"
         pii = {"version": 1, "columns": {"TB!Account": "identifier",

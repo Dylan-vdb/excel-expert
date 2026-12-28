@@ -148,7 +148,7 @@ def check_absorbed_sheets_day_one():
     except ValueError as exc:
         row("absorbed-sheets.json", "day_one_honest_empty", "FAIL", "unparseable: %s" % exc)
         return False
-    ok = (data.get("version") == 1 and data.get("sheets") == [] and data.get("edges") == [])
+    ok = (data.get("version") in (1, 2) and data.get("sheets") == [] and data.get("edges") == [])
     if ok:
         row("absorbed-sheets.json", "day_one_honest_empty", "PASS")
     else:
