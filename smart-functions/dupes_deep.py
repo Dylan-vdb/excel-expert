@@ -39,6 +39,8 @@ from common import (  # noqa: E402
     SafetyRefusal,
     cell_iso,
     cell_ref,
+    coerce_cell,
+    evidence_object,
     norm_text,
     open_csv,
     open_workbook,
@@ -195,6 +197,29 @@ def load_sheet(source, sheet_name):
 # duplicate classes
 # --------------------------------------------------------------------------
 
+def _evidence_for_rows(rows, source_cell, check_passed=True):
+    """Code-derived evidence for a duplicate finding over its member rows."""
+    reason = None
+    ambiguous = False
+    for row in rows:
+        for value in row:
+            _stored, r = coerce_cell(value)
+            if r == "ambiguous_date":
+                ambiguous = True
+                reason = r
+                break
+            if r == "error_literal" and reason is None:
+                reason = r
+        if ambiguous:
+            break
+    return evidence_object(
+        source_cell=source_cell,
+        check_passed=(check_passed and reason is None),
+        parse_ambiguous=ambiguous,
+        reason_code=reason,
+    )
+
+
 def same_key_duplicates(sheet, key_idx):
     """Data rows sharing a declared key value (full sheet, window-independent)."""
     groups = {}
@@ -212,10 +237,13 @@ def same_key_duplicates(sheet, key_idx):
     for text in order:
         members = groups[text]["members"]
         if len(members) > 1:
+            rows = [provenance(sheet.sheet_label, m["ref"]) for m in members]
             findings.append({
                 "key": describe_value(groups[text]["raw"]),
                 "count": len(members),
-                "rows": [provenance(sheet.sheet_label, m["ref"]) for m in members],
+                "rows": rows,
+                "evidence": _evidence_for_rows(
+                    [m["row"] for m in members], rows[0]),
             })
     return findings
 
@@ -233,9 +261,12 @@ def full_row_duplicates(sheet):
     for canon in order:
         members = groups[canon]
         if len(members) > 1:
+            rows = [provenance(sheet.sheet_label, m["ref"]) for m in members]
             findings.append({
                 "count": len(members),
-                "rows": [provenance(sheet.sheet_label, m["ref"]) for m in members],
+                "rows": rows,
+                "evidence": _evidence_for_rows(
+                    [m["row"] for m in members], rows[0]),
             })
     return findings
 
@@ -325,6 +356,9 @@ def twin_pairs(sheet, key_idx, field_idxs, threshold, window_n):
                     "matched": matched_count,
                     "declared": len(field_idxs),
                     "matched_fields": matched,
+                    "evidence": _evidence_for_rows(
+                        [selected[i]["row"], selected[j]["row"]],
+                        provenance(sheet.sheet_label, selected[i]["ref"])),
                 })
     window_info_out = None
     if window_n is not None:

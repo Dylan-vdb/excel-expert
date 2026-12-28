@@ -14,25 +14,24 @@ the default); .xlsm/.xlsb stay metadata-only inventory and are never
 extracted; the write guard asserts confinement before any write.
 """
 import argparse
-import re
+import json
 import sqlite3
 import sys
 import time
-from datetime import date, datetime
 from pathlib import Path
 
 from common import (
+    REASON_CODES,
     SafetyRefusal,
     assert_writes_confined,
     cell_ref,
-    cell_iso,
     classify_format,
-    error_literal,
+    coerce_cell,
+    coerce_evidence,
+    provenance,
     open_cached,
     open_workbook,
     sha256_file,
-    za_date,
-    za_number,
 )
 from index_scan import external_links, formula_external_refs, unresolved_external
 
@@ -154,69 +153,17 @@ def _is_pivot_cache_sheet(worksheet):
     return bool(_safe_pivots(worksheet))
 
 
-def coerce_cell(value):
-    """Coerce one cell -> (stored, quarantine_reason|None).
-
-    True numerics pass through; dates -> ISO; ZA text numerics parse; text
-    dates parse DD/MM with ambiguity quarantined (never guess); formulas
-    surface verbatim; anything unparseable quarantines with its reason.
-    """
-    if value is None:
-        return None, None
-    if isinstance(value, bool):
-        return None, "unparseable_value"
-    if isinstance(value, (int, float)):
-        return float(value), None
-    if isinstance(value, (datetime, date)):
-        iso = cell_iso(value)
-        if iso is None:
-            return None, "unparseable_date"
-        return iso, None
-    text = str(value)
-    if text.startswith("="):
-        return text, None  # formulas surface as formulas, never cached values
-    if not text.strip():
-        return None, None
-    number = za_number(text)
-    if number is not None:
-        return number, None
-    iso, ambiguous = za_date(text)
-    if ambiguous:
-        return None, "ambiguous_date"
-    if iso is not None:
-        return iso, None
-    if _date_like(text):
-        return None, "unparseable_date"
-    if _numeric_like(text):
-        return None, "unparseable_number"  # never guess a locale the core refuses
-    if error_literal(text):
-        return None, "error_literal"  # closed seven, any data cell any column
-    return text, None
+# coerce_cell is defined in common.py (single deterministic source of truth
+# for parsing + evidence); re-exported here for callers and tests.
+coerce_cell = coerce_cell
 
 
-_DATE_LIKE = re.compile(r"\d{1,2}[-/]\d{1,2}[-/]\d{2,4}")
-
-
-def _date_like(text):
-    return bool(_DATE_LIKE.search(text))
-
-
-def _numeric_like(text):
-    """Numeric-shaped text (digits with locale markers dot/comma/NBSP/R).
-
-    Extended to parens-wrapped and R-inside-parens accounting shapes so an
-    unparseable accounting form quarantines unparseable_number (cell+raw+
-    reason) instead of sliding into tables as a string. Valid parens
-    negatives parse earlier via za_number; this gate catches only the shapes
-    za_number refused (malformed parens, dot-decimal inside parens, ...).
-    """
-    body = text.replace("\u00a0", "").replace(" ", "")
-    body = body.replace("(", "").replace(")", "")
-    if body.startswith("R"):
-        body = body[1:]
-    if not re.fullmatch(r"[+-]?[\d.,]+", body):
-        return False
-    return re.search(r"\d", body) is not None
+def _ensure_quarantine_evidence_column(cur):
+    """Legacy dbs: add the evidence column to quarantine if missing."""
+    try:
+        cur.execute("ALTER TABLE quarantine ADD COLUMN evidence TEXT")
+    except sqlite3.OperationalError:
+        pass
 
 
 def extract_workbook(path, db_path, log=print):
@@ -253,6 +200,7 @@ def extract_workbook(path, db_path, log=print):
                 "CREATE TABLE IF NOT EXISTS _sheet_names ("
                 " sheet_slug TEXT PRIMARY KEY, sheet TEXT, header_row INTEGER)")
             _ensure_header_column(cur)
+            _ensure_quarantine_evidence_column(cur)
             slugs = {}
             total_q = 0
             for worksheet in workbook.worksheets:
@@ -304,11 +252,14 @@ def extract_workbook(path, db_path, log=print):
                     cells = (list(row) + [None] * width)[:width]
                     stored = []
                     for c_idx, value in enumerate(cells):
-                        stored_value, reason = coerce_cell(value)
-                        if reason is not None:
+                        ref = cell_ref(r_idx, c_idx + 1)
+                        stored_value, ev = coerce_evidence(
+                            value, provenance(sheet_name, ref))
+                        if ev["reason_code"] is not None:
                             raw = "" if value is None else str(value)
                             quarantines.append(
-                                (sheet_name, cell_ref(r_idx, c_idx + 1), raw, reason))
+                                (sheet_name, ref, raw, ev["reason_code"],
+                                 json.dumps(ev, sort_keys=True)))
                         stored.append(stored_value)
                     placed.append(stored)
                 placeholders = ", ".join("?" for _ in cols)
@@ -317,8 +268,8 @@ def extract_workbook(path, db_path, log=print):
                     % (slug, ", ".join('"%s"' % c for c in cols), placeholders),
                     [tuple(r) for r in placed])
                 cur.executemany(
-                    "INSERT INTO quarantine (sheet, cell, raw, reason) "
-                    "VALUES (?,?,?,?)", quarantines)
+                    "INSERT INTO quarantine (sheet, cell, raw, reason, evidence) "
+                    "VALUES (?,?,?,?,?)", quarantines)
                 total_q += len(quarantines)
                 log("sheet %r -> table %s (%d rows, %d quarantined)"
                     % (sheet_name, slug, len(placed), len(quarantines)))
@@ -400,10 +351,11 @@ def run(args):
         " sha256 TEXT, extracted_at TEXT, script_version TEXT)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS quarantine ("
-        " sheet TEXT, cell TEXT, raw TEXT, reason TEXT)")
+        " sheet TEXT, cell TEXT, raw TEXT, reason TEXT, evidence TEXT)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS _sheet_names ("
         " sheet_slug TEXT PRIMARY KEY, sheet TEXT, header_row INTEGER)")
+    _ensure_quarantine_evidence_column(conn.cursor())
     conn.commit()
     conn.close()
     total_sheets = 0

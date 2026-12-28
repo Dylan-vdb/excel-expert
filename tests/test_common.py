@@ -380,3 +380,51 @@ def test_save_index_atomic_refusal_keeps_previous(tmp_path):
     with pytest.raises(common.IndexValidationError):
         common.save_index(path, {"version": 9, "sheets": [], "edges": []})
     assert path.read_text(encoding="utf-8") == before
+
+
+# --------------------------------------------------------------------------
+# xl-012 S1: evidence objects + locked reason-code taxonomy
+# --------------------------------------------------------------------------
+
+def test_reason_code_taxonomy_locked():
+    assert common.REASON_CODES == (
+        "unparseable_date", "error_literal", "ambiguous_date",
+        "numeric_coercion", "unparseable_numeric")
+    assert common.EVIDENCE_FIELDS == (
+        "source_cell", "check_passed", "parse_ambiguous", "reason_code")
+
+
+def test_evidence_object_fields_and_validation():
+    ev = common.evidence_object("TB!B5", False, True, "ambiguous_date")
+    assert set(ev) == set(common.EVIDENCE_FIELDS)
+    assert common.is_evidence(ev)
+    assert not common.is_evidence(dict(ev, confidence=0.9))
+    with pytest.raises(ValueError):
+        common.evidence_object("TB!B5", False, False, "unparseable_number")
+    with pytest.raises(ValueError):
+        common.evidence_object("TB!B5", False, True, "error_literal")
+    with pytest.raises(ValueError):
+        common.evidence_object("TB!B5", 0.9, False, None)
+
+
+def test_coerce_evidence_deterministic(monkeypatch):
+    monkeypatch.setenv("EXCEL_SMART_RUN_DATE", "2026-10-31")
+    cases = [
+        ("01/02/2026", None, "ambiguous_date", True),
+        ("10.11", None, "ambiguous_date", True),
+        ("2026/10/31", None, "unparseable_date", False),
+        ("#REF!", None, "error_literal", False),
+        (True, None, "numeric_coercion", False),
+        ("1\u00a0234.56", None, "unparseable_numeric", False),
+        ("12\u00a0500,00", 12500.0, None, False),
+    ]
+    for raw, want_stored, reason, ambiguous in cases:
+        stored, ev = common.coerce_evidence(raw, "Calibration!B2")
+        assert stored == want_stored, raw
+        assert ev == {
+            "source_cell": "Calibration!B2",
+            "check_passed": reason is None,
+            "parse_ambiguous": ambiguous,
+            "reason_code": reason,
+        }, raw
+

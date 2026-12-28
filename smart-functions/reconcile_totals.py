@@ -21,7 +21,8 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
-from common import (SafetyRefusal, classify_format, error_literal, open_cached,
+from common import (SafetyRefusal, classify_format, coerce_cell, error_literal,
+                    evidence_from_reason, evidence_object, open_cached,
                     open_workbook, sha256_file, za_number)
 
 
@@ -86,6 +87,7 @@ def run(args):
             raise SafetyRefusal("db lacks _sheet_names metadata: %s" % db_path)
         lines = []
         unresolved = []
+        evidence = []
         for worksheet in workbook.worksheets:
             sheet_name = worksheet.title
             slug = slug_for_sheet(cur, sheet_name)
@@ -98,7 +100,7 @@ def run(args):
             header_row = header_row_for(cur, sheet_name)
             reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols,
                             width, sheet_name, tolerance, header_row,
-                            unresolved=unresolved)
+                            unresolved=unresolved, evidence_out=evidence)
         for line in lines:
             print(line)
         for entry in unresolved:
@@ -110,7 +112,8 @@ def run(args):
             raise SafetyRefusal("workbook changed during reconcile: %s" % workbook_path)
         print("reconcile done; workbook unchanged (%s)" % before[:12])
         if getattr(args, "json", False):
-            print(json.dumps({"unresolved_error_literals": unresolved}, indent=2))
+            print(json.dumps({"unresolved_error_literals": unresolved,
+                              "evidence": evidence}, indent=2))
         return 0
     finally:
         conn.close()
@@ -119,7 +122,8 @@ def run(args):
 
 
 def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
-                    sheet_name, tolerance, header_row, unresolved=None):
+                    sheet_name, tolerance, header_row, unresolved=None,
+                    evidence_out=None):
     """One sheet's declared totals against its extracted region.
 
     header_row is the detected header worksheet row carried by extract_to_db;
@@ -180,6 +184,11 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
                 lines.append(
                     "reconcile %s declared=%r computed=%s delta=n/a tolerance=%s "
                     "declared_not_numeric" % (provenance, raw, _fmt(computed), tolerance))
+                if evidence_out is not None:
+                    _reason = coerce_cell(raw)[1]
+                    evidence_out.append(evidence_from_reason(provenance, _reason)
+                                        if _reason else evidence_object(
+                                            source_cell=provenance, check_passed=False))
                 continue
             uncached_placeholder = (
                 isinstance(raw, str) and str(raw).strip().startswith("=")
@@ -193,6 +202,9 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
                     "declared_uncached_formula"
                     % (provenance, _fmt(declared_num), _fmt(computed),
                        _fmt(tolerance)))
+                if evidence_out is not None:
+                    evidence_out.append(evidence_object(
+                        source_cell=provenance, check_passed=False))
                 continue
             delta = declared_num - computed
             ok = abs(delta) <= tolerance
@@ -200,6 +212,9 @@ def reconcile_sheet(lines, cur, conn, worksheet, cached_ws, slug, cols, width,
                 "reconcile %s declared=%s computed=%s delta=%s tolerance=%s %s"
                 % (provenance, _fmt(declared_num), _fmt(computed), _fmt(delta),
                    _fmt(tolerance), "ok" if ok else "MISMATCH"))
+            if evidence_out is not None:
+                evidence_out.append(evidence_object(
+                    source_cell=provenance, check_passed=ok))
 
 
 def _value_cell(raw):
@@ -305,7 +320,9 @@ def _sum_ref_fallback(cached_ws, formula, sheet_name=None, unresolved=None):
                     ref = _cell_ref(row_no, c1 + offset)
                     where = "%s!%s" % (sheet_name or cached_ws.title, ref)
                     if unresolved is not None:
-                        unresolved.append({"cell": where, "raw": str(value)})
+                        ev = evidence_from_reason(where, "error_literal")
+                        unresolved.append({"cell": where, "raw": str(value),
+                                           "evidence": ev})
                 continue  # refusal kept: never substitute, never guess 0
             total = (total or 0.0) + float(number)
     return total if total is not None else 0.0

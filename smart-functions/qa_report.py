@@ -233,8 +233,9 @@ def render_validate(findings, counts, lines):
     if not findings:
         lines.append("(none)")
     for f in findings:
-        lines.append("- check=%s sheet=%s cell=%s detail=%s" % (
-            f.get("check"), f.get("sheet"), f.get("cell"), f.get("detail")))
+        lines.append("- check=%s sheet=%s cell=%s detail=%s evidence=%s" % (
+            f.get("check"), f.get("sheet"), f.get("cell"), f.get("detail"),
+            json.dumps(f.get("evidence"), sort_keys=True)))
     lines.append("counts: %s" % json.dumps(counts, sort_keys=True))
 
 

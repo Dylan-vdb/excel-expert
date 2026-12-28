@@ -11,11 +11,14 @@ structurally -> says so and points at extract_to_db. No write capability
 exists in this script: nothing here opens a workbook for writing or saves.
 """
 import argparse
+import io
+import json
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 
-from common import (SafetyRefusal, cell_ref, open_readonly, provenance,
-                    range_ref)
+from common import (SafetyRefusal, cell_ref, coerce_evidence, evidence_object,
+                    open_readonly, provenance, range_ref)
 from index_scan import detect_header_row
 
 AGG_OPS = ("sum", "count", "min", "max", "avg")
@@ -76,6 +79,11 @@ def read_cell(ws, r, c):
         return None
 
 
+def _record(records, text, evidence):
+    if records is not None:
+        records.append({"answer": text, "evidence": evidence})
+
+
 def cell_line(sheet, cell):
     here = provenance(sheet, cell_ref(cell.row, cell.column))
     if cell.data_type == "f":
@@ -89,7 +97,7 @@ def num(value):
     return value
 
 
-def cmd_cellref(wb, sheet, ref):
+def cmd_cellref(wb, sheet, ref, records=None):
     ws = find_sheet(wb, sheet)
     if ws is None:
         print("qa_readonly: no such sheet %r (have: %s)"
@@ -109,15 +117,23 @@ def cmd_cellref(wb, sheet, ref):
                 continue
             here = provenance(sheet, cell.coordinate)
             if cell.data_type == "f":
-                print("%s %s" % (here, cell.value))
+                text = "%s %s" % (here, cell.value)
+                ev = evidence_object(source_cell=here, check_passed=True)
             else:
-                print("%s = %s" % (here, cell.value))
+                text = "%s = %s" % (here, cell.value)
+                _stored, ev = coerce_evidence(cell.value, here)
+            print(text)
+            _record(records, text, ev)
             shown += 1
     if shown == 0:
-        print("%s empty" % provenance(sheet, range_ref(r1, c1, r2, c2)))
+        text = "%s empty" % provenance(sheet, range_ref(r1, c1, r2, c2))
+        print(text)
+        _record(records, text, evidence_object(
+            source_cell=provenance(sheet, range_ref(r1, c1, r2, c2)),
+            check_passed=True))
 
 
-def cmd_agg(wb, op, sheet, ref):
+def cmd_agg(wb, op, sheet, ref, records=None):
     ws = find_sheet(wb, sheet)
     if ws is None:
         print("qa_readonly: no such sheet %r (have: %s)"
@@ -141,7 +157,10 @@ def cmd_agg(wb, op, sheet, ref):
                 values.append(float(cell.value))
     region = provenance(sheet, range_ref(r1, c1, r2, c2))
     if not values:
-        print("qa_readonly: %s over %s no numeric cells" % (op, region))
+        text = "qa_readonly: %s over %s no numeric cells" % (op, region)
+        print(text)
+        _record(records, text, evidence_object(
+            source_cell=region, check_passed=False))
         return
     if op == "sum":
         result = sum(values)
@@ -153,20 +172,26 @@ def cmd_agg(wb, op, sheet, ref):
         result = max(values)
     else:
         result = sum(values) / len(values)
-    print("%s %s = %s" % (op, region, num(result)))
+    text = "%s %s = %s" % (op, region, num(result))
+    print(text)
+    _record(records, text, evidence_object(
+        source_cell=region, check_passed=True))
 
 
-def cmd_sheets(wb):
+def cmd_sheets(wb, records=None):
     for ws in wb.worksheets:
         try:
             used = ws.calculate_dimension()
         except Exception:
             used = range_ref(ws.min_row or 1, ws.min_column or 1,
                              ws.max_row or 1, ws.max_column or 1)
-        print("sheet %s used %s receipt %s" % (ws.title, used, provenance(ws.title, used)))
+        text = "sheet %s used %s receipt %s" % (ws.title, used, provenance(ws.title, used))
+        print(text)
+        _record(records, text, evidence_object(
+            source_cell=provenance(ws.title, used), check_passed=True))
 
 
-def cmd_headers(wb, sheet):
+def cmd_headers(wb, sheet, records=None):
     ws = find_sheet(wb, sheet)
     if ws is None:
         print("qa_readonly: no such sheet %r (have: %s)"
@@ -184,13 +209,20 @@ def cmd_headers(wb, sheet):
         if cell is None or cell.value is None:
             continue
         cells.append(cell)
-    print("header row %d on sheet %s receipt %s" % (row, sheet, provenance(sheet, range_ref(row, 1, row, max_col))))
+    text = "header row %d on sheet %s receipt %s" % (row, sheet, provenance(sheet, range_ref(row, 1, row, max_col)))
+    print(text)
+    _record(records, text, evidence_object(
+        source_cell=provenance(sheet, range_ref(row, 1, row, max_col)),
+        check_passed=True))
     for cell in cells:
         here = provenance(sheet, cell.coordinate)
-        print("  %s = %s" % (here, cell.value))
+        line = "  %s = %s" % (here, cell.value)
+        print(line)
+        _record(records, line, evidence_object(
+            source_cell=here, check_passed=True))
 
 
-def cmd_formulas(wb, sheet):
+def cmd_formulas(wb, sheet, records=None):
     ws = find_sheet(wb, sheet)
     if ws is None:
         print("qa_readonly: no such sheet %r (have: %s)"
@@ -203,53 +235,66 @@ def cmd_formulas(wb, sheet):
                 continue
             if cell.data_type == "f":
                 found.append(cell)
-    print("formulas %d on sheet %s receipt %s" % (len(found), sheet, provenance(sheet, range_ref(1, 1, ws.max_row or 1, ws.max_column or 1))))
+    text = "formulas %d on sheet %s receipt %s" % (len(found), sheet, provenance(sheet, range_ref(1, 1, ws.max_row or 1, ws.max_column or 1)))
+    print(text)
+    _record(records, text, evidence_object(
+        source_cell=provenance(sheet, range_ref(1, 1, ws.max_row or 1, ws.max_column or 1)),
+        check_passed=True))
     for cell in found[:50]:
         here = provenance(sheet, cell.coordinate)
-        print("  %s %s" % (here, cell.value))
+        line = "  %s %s" % (here, cell.value)
+        print(line)
+        _record(records, line, evidence_object(
+            source_cell=here, check_passed=True))
 
 
-def cmd_defined(wb):
+def cmd_defined(wb, records=None):
     names = wb.defined_names
     if not len(names):
-        print("qa_readonly: no defined names")
+        text = "qa_readonly: no defined names"
+        print(text)
+        _record(records, text, evidence_object(check_passed=True))
         return
     for key in names:
         entry = names[key]
         ref = getattr(entry, "attr_text", None) or ""
-        print("defined name %s -> %s" % (key, ref))
+        text = "defined name %s -> %s" % (key, ref)
+        print(text)
+        _record(records, text, evidence_object(check_passed=True))
 
 
-def answer(wb, query):
+def answer(wb, query, records=None):
     text = query.strip()
     if text == "sheets":
-        cmd_sheets(wb)
+        cmd_sheets(wb, records)
         return
     if text == "defined":
-        cmd_defined(wb)
+        cmd_defined(wb, records)
         return
     lowered = text.lower()
     if lowered.startswith("headers "):
-        cmd_headers(wb, text.split(None, 1)[1].strip())
+        cmd_headers(wb, text.split(None, 1)[1].strip(), records)
         return
     if lowered.startswith("formulas "):
-        cmd_formulas(wb, text.split(None, 1)[1].strip())
+        cmd_formulas(wb, text.split(None, 1)[1].strip(), records)
         return
     tokens = text.split(None, 1)
     if tokens and tokens[0].lower() in AGG_OPS and len(tokens) == 2:
         sheet, ref = split_sheet_ref(tokens[1].strip())
         if sheet is not None:
-            cmd_agg(wb, tokens[0].lower(), sheet, ref)
+            cmd_agg(wb, tokens[0].lower(), sheet, ref, records)
             return
     if "!" in text:
         sheet, ref = split_sheet_ref(text)
         if sheet is not None:
-            cmd_cellref(wb, sheet, ref)
+            cmd_cellref(wb, sheet, ref, records)
             return
     if parse_ref(text) is not None and wb.sheetnames:
-        cmd_cellref(wb, wb.sheetnames[0], text)
+        cmd_cellref(wb, wb.sheetnames[0], text, records)
         return
-    print("qa_readonly: unanswerable structurally: %r" % text)
+    text = "qa_readonly: unanswerable structurally: %r" % text
+    print(text)
+    _record(records, text, evidence_object(check_passed=False))
     print(EXTRACT_POINTER)
 
 
@@ -260,11 +305,18 @@ def run(args):
     except SafetyRefusal as exc:
         print("qa_readonly: refused %s (%s)" % (path, exc), file=sys.stderr)
         return 1
+    records = []
     try:
         for query in args.queries:
-            answer(wb, query)
+            if getattr(args, "json", False):
+                with redirect_stdout(io.StringIO()):
+                    answer(wb, query, records)
+            else:
+                answer(wb, query)
     finally:
         wb.close()
+    if getattr(args, "json", False):
+        print(json.dumps({"workbook": str(path), "answers": records}, indent=2))
     return 0
 
 
@@ -272,6 +324,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="qa_readonly")
     parser.add_argument("workbook", help="workbook to question (read-only)")
     parser.add_argument("queries", nargs="+", help="question | cellref | range...")
+    parser.add_argument("--json", action="store_true",
+                        help="structured answers with evidence objects for pipelines")
     args = parser.parse_args(argv)
     args.fn = run
     return args.fn(args)

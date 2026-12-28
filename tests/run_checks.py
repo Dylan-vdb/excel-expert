@@ -34,11 +34,19 @@ EXPECTED_FIXTURES = [
     "ZZ-Test-broking_hostile.xlsx",
     "ZZ-Test-register_vA.xlsx",
     "ZZ-Test-register_vB.xlsx",
+    "ZZ-Test-calibration.xlsx",
+    "ZZ-Test-calibration.json",
+    "ZZ-Test-formula_clean.xlsx",
+    "ZZ-Test-formula_seeded.xlsx",
+    "ZZ-Test-formula_seeded.json",
 ]
 LANE_CHECKS = [
+    ("evidence", "tests/checks_evidence.py"),
+    ("formula_audit", "tests/checks_formula_audit.py"),
     ("readtrio", "tests/checks_readtrio.py"),
     ("sqlite", "tests/checks_sqlite.py"),
     ("copy", "tests/checks_copy.py"),
+    ("mutation_gate", "tests/checks_mutation_gate.py"),
     ("dupes", "tests/checks_dupes.py"),
     ("rowdiff", "tests/checks_rowdiff.py"),
     ("qa", "tests/checks_qa.py"),
@@ -102,6 +110,15 @@ def check_pytest_xl():
     return code == 0
 
 
+def check_pytest_common():
+    code, out = run_cmd([sys.executable, "-m", "pytest", "tests/test_common.py", "-q"], ROOT)
+    if code == 0:
+        row("common core", "pytest tests/test_common.py", "PASS")
+    else:
+        row("common core", "pytest tests/test_common.py", "FAIL", out[-2000:])
+    return code == 0
+
+
 def check_lane(lane, relpath):
     path = ROOT / relpath
     if not path.is_file():
@@ -146,6 +163,7 @@ def main(argv=None):
         row("make_fixtures", "fixture_inventory", "SKIP", "fixtures generation failed")
     check_absorbed_sheets_day_one()
     check_pytest_xl()
+    check_pytest_common()
     for lane, relpath in LANE_CHECKS:
         check_lane(lane, relpath)
     fails = [r for r in ROWS if r[2] == "FAIL"]

@@ -18,10 +18,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-from common import SafetyRefusal, cell_ref, classify_format
+from common import (SafetyRefusal, cell_ref, classify_format,
+                    evidence_from_reason, evidence_object)
 
 DATE_QUARANTINE_REASONS = ("unparseable_date", "ambiguous_date")
-NUMBER_QUARANTINE_REASONS = ("unparseable_number", "unparseable_value")
+NUMBER_QUARANTINE_REASONS = ("numeric_coercion", "unparseable_numeric")
 ERROR_QUARANTINE_REASONS = ("error_literal",)
 
 
@@ -55,56 +56,44 @@ def check_duplicate_key_rows(cur, slug, findings):
     for value, rowid in cur.fetchall():
         if value in seen:
             sheet = original_sheet_name(cur, slug)
+            where = "%s!%s" % (sheet, cell_ref(rowid + 1, 1))
             findings.append({
                 "check": "duplicate_key_rows",
                 "sheet": sheet,
-                "cell": "%s!%s" % (sheet, cell_ref(rowid + 1, 1)),
+                "cell": where,
                 "detail": "duplicate key %r in %s" % (value, slug),
+                "evidence": evidence_object(source_cell=where, check_passed=False),
             })
         else:
             seen[value] = rowid
 
 
-def check_quarantine_dates(cur, findings, reasons):
+def _quarantine_findings(cur, findings, reasons, check_name):
     cur.execute("SELECT sheet, cell, raw, reason FROM quarantine WHERE reason IN (%s)"
                 % ",".join("?" for _ in reasons), reasons)
     rows = cur.fetchall()
     for sheet, cell, raw, reason in rows:
+        where = "%s!%s" % (sheet, cell)
         findings.append({
-            "check": "unparseable_dates",
+            "check": check_name,
             "sheet": sheet,
-            "cell": "%s!%s" % (sheet, cell),
+            "cell": where,
             "detail": "reason=%s raw=%r" % (reason, raw),
+            "evidence": evidence_from_reason(where, reason),
         })
     return len(rows)
+
+
+def check_quarantine_dates(cur, findings, reasons):
+    return _quarantine_findings(cur, findings, reasons, "unparseable_dates")
 
 
 def check_quarantine_numbers(cur, findings, reasons):
-    cur.execute("SELECT sheet, cell, raw, reason FROM quarantine WHERE reason IN (%s)"
-                % ",".join("?" for _ in reasons), reasons)
-    rows = cur.fetchall()
-    for sheet, cell, raw, reason in rows:
-        findings.append({
-            "check": "numeric_coercion_failures",
-            "sheet": sheet,
-            "cell": "%s!%s" % (sheet, cell),
-            "detail": "reason=%s raw=%r" % (reason, raw),
-        })
-    return len(rows)
+    return _quarantine_findings(cur, findings, reasons, "numeric_coercion_failures")
 
 
 def check_quarantine_errors(cur, findings, reasons):
-    cur.execute("SELECT sheet, cell, raw, reason FROM quarantine WHERE reason IN (%s)"
-                % ",".join("?" for _ in reasons), reasons)
-    rows = cur.fetchall()
-    for sheet, cell, raw, reason in rows:
-        findings.append({
-            "check": "error_literals",
-            "sheet": sheet,
-            "cell": "%s!%s" % (sheet, cell),
-            "detail": "reason=%s raw=%r" % (reason, raw),
-        })
-    return len(rows)
+    return _quarantine_findings(cur, findings, reasons, "error_literals")
 
 
 def check_missing_empty_headers(cur, slug, findings):
@@ -112,11 +101,13 @@ def check_missing_empty_headers(cur, slug, findings):
     sheet = original_sheet_name(cur, slug)
     for idx, col in enumerate(cols):
         if col.startswith("col_") and col[4:].isdigit():
+            where = "%s!%s" % (sheet, cell_ref(1, idx + 1))
             findings.append({
                 "check": "missing_empty_headers",
                 "sheet": sheet,
-                "cell": "%s!%s" % (sheet, cell_ref(1, idx + 1)),
+                "cell": where,
                 "detail": "empty header cell in %s" % slug,
+                "evidence": evidence_object(source_cell=where, check_passed=False),
             })
 
 
@@ -189,7 +180,7 @@ def _scratch_extract(workbook):
     conn.execute("CREATE TABLE IF NOT EXISTS _extracts ("
                  " sha256 TEXT, extracted_at TEXT, script_version TEXT)")
     conn.execute("CREATE TABLE IF NOT EXISTS quarantine ("
-                 " sheet TEXT, cell TEXT, raw TEXT, reason TEXT)")
+                 " sheet TEXT, cell TEXT, raw TEXT, reason TEXT, evidence TEXT)")
     conn.commit()
     conn.close()
     try:

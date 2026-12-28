@@ -36,8 +36,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
-    SafetyRefusal, cell_iso, cell_ref, classify_format, load_index,
-    norm_text, open_csv, open_workbook,
+    SafetyRefusal, cell_iso, cell_ref, classify_format, coerce_cell,
+    evidence_from_reason, evidence_object, load_index, norm_text, open_csv,
+    open_workbook,
 )
 
 RESERVED_TABLES = ("_extracts", "quarantine", "_sheet_names")
@@ -103,6 +104,17 @@ def cell_equal(a, b, tolerance):
     if a_iso is not None and b_iso is not None:
         return norm_text(a_iso) == norm_text(b_iso)
     return False
+
+
+def cell_evidence(source_cell, a, b, tolerance=0.01, passed=None):
+    """Code-derived evidence for a compared pair of cells."""
+    for value in (a, b):
+        _stored, reason = coerce_cell(value)
+        if reason in ("ambiguous_date", "error_literal", "numeric_coercion",
+                      "unparseable_numeric", "unparseable_date"):
+            return evidence_from_reason(source_cell or None, reason)
+    ok = cell_equal(a, b, tolerance) if passed is None else passed
+    return evidence_object(source_cell=source_cell or None, check_passed=ok)
 
 
 def display(value):
@@ -422,54 +434,78 @@ def diff_pair(label_a, label_b, rows_a, rows_b, key_cols, flag_cols,
         if kt not in index_a:
             rec = index_b[kt]
             loc = _location(rec, key_cols)
+            ev = cell_evidence(loc, rec[key_cols[0]][0], None, tolerance,
+                               passed=False)
             buckets["NEW"].append({"key": [display(rec[c][0]) if c in rec else "(empty)"
                                            for c in key_cols],
-                                   "location": loc})
+                                   "location": loc, "evidence": ev})
     for kt in index_a:
         if kt not in index_b:
             rec = index_a[kt]
             loc = _location(rec, key_cols)
+            ev = cell_evidence(loc, rec[key_cols[0]][0], None, tolerance,
+                               passed=False)
             buckets["DROPPED"].append({"key": [display(rec[c][0]) if c in rec else "(empty)"
                                               for c in key_cols],
-                                       "location": loc})
+                                       "location": loc, "evidence": ev})
     for kt in index_a:
         if kt not in index_b:
             continue
         rec_a = index_a[kt]
         rec_b = index_b[kt]
         keydisp = [display(rec_a[c][0]) if c in rec_a else "(empty)" for c in key_cols]
+        loc_a = _location(rec_a, key_cols)
+        loc_b = _location(rec_b, key_cols)
         flag_changes = []
         for col in active_flags:
             va = rec_a[col][0] if col in rec_a else None
             vb = rec_b[col][0] if col in rec_b else None
             if not cell_equal(va, vb, tolerance):
+                ref_a = rec_a[col][1] if col in rec_a else ""
                 flag_changes.append({"field": col, "old": display(va),
                                      "new": display(vb),
-                                     "refA": rec_a[col][1] if col in rec_a else "",
-                                     "refB": rec_b[col][1] if col in rec_b else ""})
+                                     "refA": ref_a,
+                                     "refB": rec_b[col][1] if col in rec_b else "",
+                                     "evidence": cell_evidence(ref_a, va, vb,
+                                                               tolerance, False)})
         if flag_changes:
             buckets["FLAG-FLIPPED"].append({"key": keydisp,
-                                            "locationA": _location(rec_a, key_cols),
-                                            "locationB": _location(rec_b, key_cols),
-                                            "flags": flag_changes})
+                                            "locationA": loc_a,
+                                            "locationB": loc_b,
+                                            "flags": flag_changes,
+                                            "evidence": cell_evidence(
+                                                loc_a, rec_a[key_cols[0]][0],
+                                                rec_b[key_cols[0]][0],
+                                                tolerance, False)})
             continue
         changes = []
         for col in fields:
             va = rec_a[col][0] if col in rec_a else None
             vb = rec_b[col][0] if col in rec_b else None
             if not cell_equal(va, vb, tolerance):
+                ref_a = rec_a[col][1] if col in rec_a else ""
                 changes.append({"field": col, "old": display(va), "new": display(vb),
-                                "refA": rec_a[col][1] if col in rec_a else "",
-                                "refB": rec_b[col][1] if col in rec_b else ""})
+                                "refA": ref_a,
+                                "refB": rec_b[col][1] if col in rec_b else "",
+                                "evidence": cell_evidence(ref_a, va, vb,
+                                                          tolerance, False)})
         if changes:
             buckets["CHANGED"].append({"key": keydisp,
-                                       "locationA": _location(rec_a, key_cols),
-                                       "locationB": _location(rec_b, key_cols),
-                                       "fields": changes})
+                                       "locationA": loc_a,
+                                       "locationB": loc_b,
+                                       "fields": changes,
+                                       "evidence": cell_evidence(
+                                           loc_a, rec_a[key_cols[0]][0],
+                                           rec_b[key_cols[0]][0],
+                                           tolerance, False)})
         else:
             buckets["SAME"].append({"key": keydisp,
-                                    "locationA": _location(rec_a, key_cols),
-                                    "locationB": _location(rec_b, key_cols)})
+                                    "locationA": loc_a,
+                                    "locationB": loc_b,
+                                    "evidence": cell_evidence(
+                                        loc_a, rec_a[key_cols[0]][0],
+                                        rec_b[key_cols[0]][0],
+                                        tolerance, True)})
     counts = {name: len(buckets[name]) for name in buckets}
     total = counts["NEW"] + counts["DROPPED"] + counts["CHANGED"] + \
         counts["FLAG-FLIPPED"] + counts["SAME"]
