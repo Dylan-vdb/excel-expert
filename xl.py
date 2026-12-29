@@ -80,6 +80,19 @@ def cmd_find(args):
         wb.close()
 
 
+def cmd_doctor(args):
+    """Delegate to smart-functions/doctor.py (read-only diagnostic bundle)."""
+    sf = Path(__file__).resolve().parent / "smart-functions"
+    sys.path.insert(0, str(sf))
+    import doctor
+    argv = list(args.workbook)
+    if args.out:
+        argv += ["--out", args.out]
+    if args.db:
+        argv += ["--db", args.db]
+    return doctor.main(argv)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="xl", description="Excel expert CLI (v0 proxy)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -106,6 +119,12 @@ def main(argv=None):
     p.add_argument("--sheet", default=None, help="sheet name (default: all)")
     p.add_argument("--regex", action="store_true", default=False, help="treat pattern as a regex (case-insensitive)")
     p.set_defaults(fn=cmd_find)
+
+    p = sub.add_parser("doctor", help="write a POPIA-safe diagnostic bundle to send for help (metadata only, never cell contents)")
+    p.add_argument("workbook", nargs="*", help="optional workbook path(s) to describe")
+    p.add_argument("--out", default=None, help="output directory (default: xl-doctor-output)")
+    p.add_argument("--db", default=None, help="extraction SQLite db for reason-code counts")
+    p.set_defaults(fn=cmd_doctor)
 
     args = parser.parse_args(argv)
     args.fn(args)
