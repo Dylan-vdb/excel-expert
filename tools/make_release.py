@@ -197,13 +197,14 @@ def main():
             fail(rows, "START-HERE.md injected", "docs/friend-start-here.md missing")
         ok(rows, "staged copy", f"{sum(1 for _ in stage.rglob('*') if _.is_file())} files "
                                 f"({ignored} paths excluded)")
-        # The tool's runtime index must exist as a minimal, EMPTY v2 for the
-        # self-check (the qa lane asserts qa_report never writes it) and as the
-        # friend's valid day-one state — never ship the PM's dogfood index.
+        # The tool's runtime index must exist as the DAY-ONE EMPTY v1 index for
+        # the self-check (test_common + checks_readtrio pin the tracked file to
+        # exactly {"version": 1, "sheets": [], "edges": []}) — never ship the
+        # PM's dogfood index; index_scan bumps it to v2 on the friend's first scan.
         idx = stage / "absorbed-sheets.json"
         if not idx.is_file():
-            idx.write_text('{"version": 2, "sheets": [], "edges": []}', encoding="utf-8")
-            ok(rows, "minimal empty v2 index injected", "day-one state, no dogfood data")
+            idx.write_text('{"version": 1, "sheets": [], "edges": []}', encoding="utf-8")
+            ok(rows, "day-one empty v1 index injected", "the tracked contract state")
 
         print("=== RELEASE CHECK (model-independence doctrine) ===")
         scan_stage(stage, rows)
