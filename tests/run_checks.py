@@ -55,6 +55,7 @@ LANE_CHECKS = [
     ("reconcile", "tests/checks_reconcile.py"),
     ("index", "tests/checks_index.py"),
     ("ergonomics", "tests/checks_ergonomics.py"),
+    ("doctor", "tests/checks_doctor.py"),
 ]
 
 ROWS = []
