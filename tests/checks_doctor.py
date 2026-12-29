@@ -272,6 +272,24 @@ else:
     row("doctor", "bad_format_error_entry", "FAIL", str(d5["workbooks"]))
     print("checks_doctor: FAIL"); raise SystemExit(1)
 
+
+# macro + date1904 hints
+for fixture_name, expected_code in [("ZZ-Test-price_list.xlsm", "macro_enabled_workbook"),
+                                    ("ZZ-Test-mgmt_accounts_1904.xlsx", "date1904_epoch")]:
+    od = tmpdir / ("out_hint_" + expected_code)
+    od.mkdir(exist_ok=True)
+    code, out_txt = run_script([str(SCRIPTS / "doctor.py"), str(FIXTURES / fixture_name), "--out", str(od)])
+    if code != 0:
+        row("doctor", "hint_" + expected_code, "FAIL", out_txt[-500:])
+        print("checks_doctor: FAIL"); raise SystemExit(1)
+    jf = list(od.glob("xl-doctor-*.json"))
+    d = json.loads(jf[0].read_text(encoding="utf-8"))
+    codes = [h["code"] for h in d["workbooks"][0].get("hints", [])]
+    if expected_code not in codes:
+        row("doctor", "hint_" + expected_code, "FAIL", "codes=%r" % codes)
+        print("checks_doctor: FAIL"); raise SystemExit(1)
+    row("doctor", "hint_" + expected_code, "PASS")
+
 # cleanup db
 try:
     db_path.unlink()
