@@ -387,7 +387,12 @@ def write_calibration(dest):
                 },
             },
         })
+    hidden = wb.add_worksheet("HiddenLedger")
+    hidden.hide()
+    hidden.write(0, 0, "Ref", bold)
+    hidden.write(0, 1, "Amount", bold)
     wb.close()
+    inject_external_link_stub(path)
     doc = {
         "version": 1,
         "run_date": CALIBRATION_RUN_DATE,
