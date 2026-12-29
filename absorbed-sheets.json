@@ -1,29 +1,5 @@
 {
   "version": 1,
-  "sheets": [
-    {
-      "role": "ZZ-Dogfood Books",
-      "owner": "unset",
-      "touch_cadence": "unknown",
-      "feeds": [],
-      "fed_by": [],
-      "client_data": false,
-      "signoff_state": "draft",
-      "staleness_status": "drifted",
-      "engagement_ref": null,
-      "seasonality_tag": null,
-      "pii_classification": "none",
-      "last_verified_at": null,
-      "id": "zz_dogfood_books",
-      "path": "D:\\Hermes-Audax\\data\\excel\\state\\dogfood\\ZZ-Dogfood Books.xlsx",
-      "sha256": "8b6e4fe84522d9618117e2f4fb18ef34af5814945bafad4af6b0971f3290a733",
-      "last_seen": "2026-12-26",
-      "format": "xlsx",
-      "macros": false,
-      "formula_density": 0.0008590011044299914,
-      "lock_state": "clean",
-      "location_class": "local"
-    }
-  ],
+  "sheets": [],
   "edges": []
 }
