@@ -364,11 +364,11 @@ def test_index_edge_required_fields():
     assert any("note" in e for e in errors)
 
 
-def test_index_version_must_be_one(tmp_path):
-    errors, _ = common.validate_index({"version": 2, "sheets": [], "edges": []})
+def test_index_version_must_be_valid(tmp_path):
+    errors, _ = common.validate_index({"version": 99, "sheets": [], "edges": []})
     assert errors
     path = tmp_path / "idx.json"
-    path.write_text(json.dumps({"version": 2, "sheets": [], "edges": []}), encoding="utf-8")
+    path.write_text(json.dumps({"version": 99, "sheets": [], "edges": []}), encoding="utf-8")
     with pytest.raises(common.IndexValidationError):
         common.load_index(path)
 

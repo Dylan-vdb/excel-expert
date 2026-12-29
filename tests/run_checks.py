@@ -39,6 +39,7 @@ EXPECTED_FIXTURES = [
     "ZZ-Test-formula_clean.xlsx",
     "ZZ-Test-formula_seeded.xlsx",
     "ZZ-Test-formula_seeded.json",
+    "ZZ-Test-reconcile.xlsx",
 ]
 LANE_CHECKS = [
     ("evidence", "tests/checks_evidence.py"),
@@ -50,6 +51,10 @@ LANE_CHECKS = [
     ("dupes", "tests/checks_dupes.py"),
     ("rowdiff", "tests/checks_rowdiff.py"),
     ("qa", "tests/checks_qa.py"),
+    ("qa_readonly", "tests/checks_qa_readonly.py"),
+    ("reconcile", "tests/checks_reconcile.py"),
+    ("index", "tests/checks_index.py"),
+    ("ergonomics", "tests/checks_ergonomics.py"),
 ]
 
 ROWS = []
@@ -144,7 +149,7 @@ def check_absorbed_sheets_day_one():
     except ValueError as exc:
         row("absorbed-sheets.json", "day_one_honest_empty", "FAIL", "unparseable: %s" % exc)
         return False
-    ok = (data.get("version") == 1 and data.get("sheets") == [] and data.get("edges") == [])
+    ok = (data.get("version") in (1, 2) and data.get("sheets") == [] and data.get("edges") == [])
     if ok:
         row("absorbed-sheets.json", "day_one_honest_empty", "PASS")
     else:

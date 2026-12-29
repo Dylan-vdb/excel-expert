@@ -43,7 +43,7 @@ STALENESS_TOKENS = ("fresh", "stale_upstream", "missing", "drifted")
 SIGNOFF_TOKENS = ("draft", "reviewed", "locked_period", "filed")
 PII_TOKENS = ("none", "low", "popia_restricted")
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 
 SHEET_FIELDS = (
     "id", "path", "role", "feeds", "fed_by", "owner", "touch_cadence",
@@ -993,8 +993,8 @@ def validate_index(data):
     if not isinstance(data, dict):
         return ["index must be an object"], warnings
     version = data.get("version")
-    if version != INDEX_VERSION:
-        errors.append("version must be %d, got %r" % (INDEX_VERSION, version))
+    if version not in (1, INDEX_VERSION):
+        errors.append("version must be 1 or %d, got %r" % (INDEX_VERSION, version))
     sheets = data.get("sheets")
     edges = data.get("edges")
     if not isinstance(sheets, list):

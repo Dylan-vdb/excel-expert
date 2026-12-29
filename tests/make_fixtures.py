@@ -520,8 +520,34 @@ def generate(dest):
     write_calibration(dest)
     write_formula_clean(dest)
     write_formula_seeded(dest)
+    write_reconcile(dest)
     for child in sorted(dest.iterdir()):
         print("fixture", child.name)
+
+
+def write_reconcile(dest):
+    path = dest / "ZZ-Test-reconcile.xlsx"
+    wb = xlsxwriter.Workbook(str(path))
+    ws = wb.add_worksheet("TB")
+    ws.write(0, 0, "Item")
+    ws.write(0, 1, "Amount")
+    vals = [10, 20, 30, 40, 50, 60]
+    for i, v in enumerate(vals):
+        ws.write(1 + i, 0, "Item%d" % (i + 1))
+        ws.write(1 + i, 1, v)
+    # subtotal row (row 8, 1-based): SUM of first 3
+    ws.write(7, 0, "Subtotal")
+    ws.write_formula(7, 1, "=SUM(B2:B4)")
+    # correct total (row 9): SUM of all data
+    ws.write(8, 0, "Total")
+    ws.write_formula(8, 1, "=SUM(B2:B7)")
+    # double-counting grand total (row 10): SUM(B2:B7)-B8  (B8 is itself a SUM)
+    ws.write(9, 0, "Grand Total")
+    ws.write_formula(9, 1, "=SUM(B2:B7)-B8")
+    # non-computable formula total (row 11)
+    ws.write(10, 0, "Balance")
+    ws.write_formula(10, 1, "=SUMPRODUCT(B2:B7)")
+    wb.close()
 
 
 def main(argv=None):

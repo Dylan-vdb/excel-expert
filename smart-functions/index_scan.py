@@ -156,8 +156,36 @@ def sheet_inventory(workbook):
         except Exception:
             used = "%s:%s" % (cell_ref(ws.min_row or 1, ws.min_column or 1),
                               cell_ref(ws.max_row or 1, ws.max_column or 1))
-        rows.append({"sheet": ws.title, "used": used,
-                     "header_row": detect_header_row(ws)})
+        header = detect_header_row(ws)
+        col_names = []
+        if header is not None:
+            max_col = ws.max_column or 1
+            for c in range(1, max_col + 1):
+                try:
+                    cell = ws.cell(row=header, column=c)
+                except Exception:
+                    continue
+                if cell is not None and cell.value is not None:
+                    col_names.append(str(cell.value))
+        # formula count for this sheet
+        fc = 0
+        ne = 0
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell is None or cell.value is None:
+                    continue
+                ne += 1
+                if cell.data_type == "f":
+                    fc += 1
+        hidden = getattr(ws, "sheet_state", "visible") != "visible"
+        protected = bool(getattr(ws, "protection", None) and getattr(ws.protection, "sheet", False))
+        visibility = "hidden" if hidden else "visible"
+        if protected:
+            visibility = visibility + "+protected"
+        rows.append({"name": ws.title, "visibility": visibility,
+                     "used_range": used, "header_row": header,
+                     "column_names": col_names, "formula_count": fc,
+                     "external_links": []})
     return rows
 
 
@@ -262,8 +290,11 @@ def xlsb_zip_inventory(path):
         links = []
     refs = []
     scan = {
-        "format": "xlsb", "sheets": [{"sheet": s, "used": "n/a",
-                                      "header_row": None} for s in sheets],
+        "format": "xlsb", "sheets": [{"name": s, "visibility": "visible",
+                                      "used_range": "n/a", "header_row": None,
+                                      "column_names": [], "formula_count": None,
+                                      "external_links": [], "scan_date": None}
+                                     for s in sheets],
         "formulas": None, "non_empty": None, "formula_density": 0.0,
         "macros": vba_project_present(path), "date1904": date1904,
         "defined_names": [{"name": n, "ref": r, "sheet_scope": None}
@@ -305,6 +336,7 @@ def stamp_entry(entry, path, digest, scan):
     entry["formula_density"] = scan["formula_density"]
     entry["lock_state"] = scan["lock_state"]
     entry["location_class"] = scan["location_class"]
+    entry["sheets"] = scan.get("sheets", [])
 
 
 def scan_workbook(path, today):
@@ -317,9 +349,14 @@ def scan_workbook(path, today):
         rows = list(reader)
         handle.close()
         header = rows[0] if rows else []
-        scan["sheets"] = [{"sheet": path.stem,
-                           "used": range_ref(1, 1, len(rows), max(len(header), 1)),
-                           "header_row": 1 if header else None}]
+        scan["sheets"] = [{"name": path.stem,
+                           "visibility": "visible",
+                           "used_range": range_ref(1, 1, len(rows), max(len(header), 1)),
+                           "header_row": 1 if header else None,
+                           "column_names": [str(h) for h in header if h is not None],
+                           "formula_count": 0,
+                           "external_links": [],
+                           "scan_date": today}]
         scan["formulas"] = 0
         scan["non_empty"] = sum(1 for row in rows for c in row if c not in (None, ""))
         scan["external_links"] = []
@@ -339,6 +376,12 @@ def scan_workbook(path, today):
     wb = open_readonly(path)
     try:
         scan["sheets"] = sheet_inventory(wb)
+        for sh in scan["sheets"]:
+            sh["scan_date"] = today
+        # per-sheet external links (same list for all sheets; metadata only)
+        links = external_links(path)
+        for sh in scan["sheets"]:
+            sh["external_links"] = links
         formulas, non_empty = count_formulas(wb)
         scan["formulas"] = formulas
         scan["non_empty"] = non_empty
@@ -362,7 +405,9 @@ def print_report(path, scan):
     print("  format: %s" % scan["format"])
     for sheet in scan["sheets"]:
         header = sheet.get("header_row")
-        line = "  sheet %s used %s" % (sheet["sheet"], sheet["used"])
+        name = sheet.get("name", sheet.get("sheet"))
+        used = sheet.get("used_range", sheet.get("used"))
+        line = "  sheet %s used %s visibility %s" % (name, used, sheet.get("visibility", "visible"))
         if header:
             line += " header_row %d" % header
         else:
@@ -393,8 +438,13 @@ def run(args):
     index_path = Path(args.index)
     import datetime as _dt
     today = _dt.date.today().isoformat()
-    data = load_index(index_path)
+    try:
+        data = load_index(index_path)
+    except Exception:
+        data = {"version": 2, "sheets": [], "edges": []}
     sheets = data.setdefault("sheets", [])
+    data.setdefault("version", 2)
+    data.setdefault("edges", [])
     taken = {s.get("id") for s in sheets if isinstance(s, dict)}
     failures = 0
     for path in workbooks:

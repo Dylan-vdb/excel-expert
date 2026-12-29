@@ -17,7 +17,7 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from common import (SafetyRefusal, cell_ref, coerce_evidence, evidence_object,
+from common import (NBSP, SafetyRefusal, cell_ref, coerce_evidence, evidence_object,
                     open_readonly, provenance, range_ref)
 from index_scan import detect_header_row
 
@@ -146,6 +146,8 @@ def cmd_agg(wb, op, sheet, ref, records=None):
         return
     r1, c1, r2, c2 = box
     values = []
+    skipped_text = []
+    quarantined = []
     for r in range(r1, r2 + 1):
         for c in range(c1, c2 + 1):
             cell = read_cell(ws, r, c)
@@ -153,11 +155,29 @@ def cmd_agg(wb, op, sheet, ref, records=None):
                 continue
             if cell.data_type == "f" or isinstance(cell.value, bool):
                 continue
+            if isinstance(cell.value, str):
+                # NBSP-formatted numeric -> quarantine, never silently drop
+                raw = cell.value
+                if raw.strip() and NBSP in raw:
+                    quarantined.append((cell.coordinate, raw))
+                else:
+                    skipped_text.append(cell.coordinate)
+                continue
             if isinstance(cell.value, (int, float)):
                 values.append(float(cell.value))
     region = provenance(sheet, range_ref(r1, c1, r2, c2))
-    if not values:
+    for coord in skipped_text:
+        print("qa_readonly: skipped text cell %s" % provenance(sheet, coord))
+    for coord, raw in quarantined:
+        print("qa_readonly: quarantined NBSP numeric %s = %r" % (provenance(sheet, coord), raw))
+    if not values and not quarantined and not skipped_text:
         text = "qa_readonly: %s over %s no numeric cells" % (op, region)
+        print(text)
+        _record(records, text, evidence_object(
+            source_cell=region, check_passed=False))
+        return
+    if not values:
+        text = "qa_readonly: %s over %s no computable numeric cells" % (op, region)
         print(text)
         _record(records, text, evidence_object(
             source_cell=region, check_passed=False))
@@ -185,7 +205,10 @@ def cmd_sheets(wb, records=None):
         except Exception:
             used = range_ref(ws.min_row or 1, ws.min_column or 1,
                              ws.max_row or 1, ws.max_column or 1)
-        text = "sheet %s used %s receipt %s" % (ws.title, used, provenance(ws.title, used))
+        hidden = getattr(ws, "sheet_state", "visible") != "visible"
+        protected = bool(getattr(ws, "protection", None) and ws.protection.sheet)
+        text = "sheet %s used %s hidden=%s protected=%s receipt %s" % (
+            ws.title, used, hidden, protected, provenance(ws.title, used))
         print(text)
         _record(records, text, evidence_object(
             source_cell=provenance(ws.title, used), check_passed=True))
@@ -250,12 +273,16 @@ def cmd_formulas(wb, sheet, records=None):
 
 def cmd_defined(wb, records=None):
     names = wb.defined_names
-    if not len(names):
+    try:
+        keys = list(names)
+    except Exception:
+        keys = []
+    if not keys:
         text = "qa_readonly: no defined names"
         print(text)
         _record(records, text, evidence_object(check_passed=True))
         return
-    for key in names:
+    for key in keys:
         entry = names[key]
         ref = getattr(entry, "attr_text", None) or ""
         text = "defined name %s -> %s" % (key, ref)
@@ -263,15 +290,59 @@ def cmd_defined(wb, records=None):
         _record(records, text, evidence_object(check_passed=True))
 
 
-def answer(wb, query, records=None):
+def cmd_macros(wb, path=None, records=None):
+    has_vba = False
+    if path is not None:
+        try:
+            import zipfile
+            z = zipfile.ZipFile(str(path))
+            has_vba = "xl/vbaProject.bin" in z.namelist()
+            z.close()
+        except Exception:
+            has_vba = False
+    text = "macros present: %s" % bool(has_vba)
+    print(text)
+    _record(records, text, evidence_object(check_passed=True))
+
+
+def cmd_external_links(wb, records=None):
+    links = getattr(wb, "external_links", None) or []
+    if not links:
+        text = "qa_readonly: no external links"
+        print(text)
+        _record(records, text, evidence_object(check_passed=True))
+        return
+    for link in links:
+        text = "external link: %s" % getattr(link, "target", link)
+        print(text)
+        _record(records, text, evidence_object(check_passed=True))
+
+
+def answer(wb, query, records=None, path=None):
     text = query.strip()
+    lowered = text.lower()
     if text == "sheets":
         cmd_sheets(wb, records)
         return
     if text == "defined":
         cmd_defined(wb, records)
         return
-    lowered = text.lower()
+    if text == "macros":
+        cmd_macros(wb, path=path, records=records)
+        return
+    if text in ("external", "external links", "externallinks"):
+        cmd_external_links(wb, records)
+        return
+    if lowered.startswith("used ") or lowered.startswith("dimensions "):
+        sheet = text.split(None, 1)[1].strip() if " " in text else (wb.sheetnames[0] if wb.sheetnames else None)
+        if sheet is not None:
+            ws = find_sheet(wb, sheet)
+            if ws is not None:
+                used = ws.calculate_dimension()
+                text = "used range %s on sheet %s receipt %s" % (used, sheet, provenance(sheet, used))
+                print(text)
+                _record(records, text, evidence_object(source_cell=provenance(sheet, used), check_passed=True))
+        return
     if lowered.startswith("headers "):
         cmd_headers(wb, text.split(None, 1)[1].strip(), records)
         return
@@ -310,9 +381,9 @@ def run(args):
         for query in args.queries:
             if getattr(args, "json", False):
                 with redirect_stdout(io.StringIO()):
-                    answer(wb, query, records)
+                    answer(wb, query, records, path=path)
             else:
-                answer(wb, query)
+                answer(wb, query, None, path=path)
     finally:
         wb.close()
     if getattr(args, "json", False):
