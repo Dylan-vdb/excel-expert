@@ -228,10 +228,10 @@ if q.get("counts") == expected_counts:
 else:
     row("doctor", "quarantine_counts", "FAIL", "got %r" % q.get("counts"))
     print("checks_doctor: FAIL"); raise SystemExit(1)
-if isinstance(q.get("total_checked_cells"), int):
-    row("doctor", "total_checked_cells_int", "PASS")
+if isinstance(q.get("total_checked_cells"), int) and q.get("total_checked_cells") == 36:
+    row("doctor", "total_checked_cells_value", "PASS")
 else:
-    row("doctor", "total_checked_cells_int", "FAIL", str(q.get("total_checked_cells")))
+    row("doctor", "total_checked_cells_value", "FAIL", str(q.get("total_checked_cells")))
     print("checks_doctor: FAIL"); raise SystemExit(1)
 
 # Without db (no adjacent db): use a copy in a fresh dir with no db
@@ -253,6 +253,23 @@ if q4.get("not_extracted") is True and "extract_command" in q4:
     row("doctor", "not_extracted_note", "PASS")
 else:
     row("doctor", "not_extracted_note", "FAIL", str(q4))
+    print("checks_doctor: FAIL"); raise SystemExit(1)
+
+# Unreadable/mismatched-format workbook: exit 0, error entry
+bad = tmpdir / "bad.xlsx"
+bad.write_text("not a workbook", encoding="utf-8")
+out5 = tmpdir / "out5"
+out5.mkdir()
+code, out_txt = run_script([str(SCRIPTS / "doctor.py"), str(bad), "--out", str(out5)])
+if code != 0:
+    row("doctor", "bad_format_exit_zero", "FAIL", out_txt[-500:])
+    print("checks_doctor: FAIL"); raise SystemExit(1)
+jf5 = list(out5.glob("xl-doctor-*.json"))
+d5 = json.loads(jf5[0].read_text(encoding="utf-8"))
+if any(w.get("status") == "error" for w in d5["workbooks"]):
+    row("doctor", "bad_format_error_entry", "PASS")
+else:
+    row("doctor", "bad_format_error_entry", "FAIL", str(d5["workbooks"]))
     print("checks_doctor: FAIL"); raise SystemExit(1)
 
 # cleanup db

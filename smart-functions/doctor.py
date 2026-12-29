@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import platform
 import sqlite3
 import sys
@@ -92,7 +91,7 @@ def derive_tool_commit():
 
 
 def discover_db(workbook_path, explicit_db):
-    """Return (db_path or None, db_error or None)."""
+    """Return (db_path or None, db_error or None). Declared candidates only."""
     if explicit_db is not None:
         p = Path(explicit_db)
         if p.is_file():
@@ -100,23 +99,12 @@ def discover_db(workbook_path, explicit_db):
         return None, "db not found: %s" % explicit_db
     parent = Path(workbook_path).resolve().parent
     stem = Path(workbook_path).stem
+    repo_root = Path(__file__).resolve().parents[1]
     candidates = [
         parent / ("%s.sqlite" % stem),
-        parent / ("%s.db" % stem),
         parent / "absorbed.sqlite",
-        parent / "absorbed.db",
+        repo_root / "state" / "absorbed.sqlite",
     ]
-    # any *.db / *.sqlite in the workbook dir, sorted
-    try:
-        for p in sorted(parent.glob("*.db")) + sorted(parent.glob("*.sqlite")):
-            if p not in candidates:
-                candidates.append(p)
-    except Exception:
-        pass
-    # state/ relative to cwd
-    cwd = Path.cwd()
-    for name in ("absorbed.sqlite", "absorbed.db"):
-        candidates.append(cwd / "state" / name)
     for c in candidates:
         if c.is_file():
             return str(c), None
@@ -142,7 +130,7 @@ def build_quarantine(workbook_path, db_path):
                     if reason in counts:
                         counts[reason] += int(cnt)
             except sqlite3.Error:
-                pass
+                raise
             total_quarantined = sum(counts.values())
             # total_checked_cells: sum row_count * column_count over user data tables
             try:
@@ -169,7 +157,7 @@ def build_quarantine(workbook_path, db_path):
             conn.close()
     except Exception as exc:
         return {"not_extracted": True,
-                "extract_command": "python smart-functions/extract_to_db.py %s" % workbook_path,
+                "extract_command": "python smart-functions/extract_to_db.py %s --db state/absorbed.sqlite" % workbook_path,
                 "db_path": db_path,
                 "db_error": "%s: %s" % (type(exc).__name__, exc)}
     result = {
@@ -258,21 +246,15 @@ def process_workbook(path, explicit_db):
         scan = index_scan.scan_workbook(Path(path), today)
         entry["metadata"] = build_metadata(scan)
         db_path, db_err = discover_db(path, explicit_db)
-        if db_err and db_path is None and explicit_db is not None:
-            # explicit db missing -> treat as no db with db_error
-            q = build_quarantine(path, None)
-            q["db_error"] = db_err
+        if db_path is None and db_err is not None:
+            q = {"not_extracted": True,
+                 "extract_command": "python smart-functions/extract_to_db.py %s --db state/absorbed.sqlite" % path,
+                 "db_error": db_err}
             entry["quarantine"] = q
         else:
-            if db_path is None and db_err is not None and explicit_db is not None:
-                q = {"not_extracted": True,
-                     "extract_command": "python smart-functions/extract_to_db.py %s" % path,
-                     "db_error": db_err}
-                entry["quarantine"] = q
-            else:
-                entry["quarantine"] = build_quarantine(path, db_path)
+            entry["quarantine"] = build_quarantine(path, db_path)
         entry["hints"] = build_hints(scan, entry["metadata"])
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         entry["status"] = "error"
         entry["error"] = "%s: %s" % (type(exc).__name__, exc)
         entry["metadata"] = None
@@ -317,9 +299,27 @@ def render_markdown(doc):
             lines.append("Error: %s" % wb["error"])
             lines.append("")
             continue
+        if wb["status"] == "error":
+            lines.append("Error: %s" % wb["error"])
+            lines.append("")
+            continue
         md = wb["metadata"]
         lines.append("Format: %s" % md["format"])
-        lines.append("Sheets: %s" % ", ".join("%s (%s)" % (s["name"], s["visibility"]) for s in md["sheets"]))
+        lines.append("Macros: %s" % md["macros"])
+        lines.append("Date1904: %s" % md["date1904"])
+        lines.append("Lock state: %s" % md["lock_state"])
+        lines.append("Location class: %s" % md["location_class"])
+        lines.append("Formula count: %s" % md["formula_count"])
+        lines.append("Non-empty cells: %s" % md["non_empty_cells"])
+        lines.append("Formula density: %s" % md["formula_density"])
+        lines.append("Defined names: %s" % md["defined_names_count"])
+        lines.append("External links: %s" % md["external_links"])
+        lines.append("Unresolved external links: %s" % md["unresolved_external_links"])
+        lines.append("Sheets:")
+        for s in md["sheets"]:
+            lines.append("  - %s (%s): used_range=%s, header_row=%s, formula_count=%s, columns=%s, external_links=%s"
+                         % (s["name"], s["visibility"], s["used_range"], s["header_row"],
+                            s["formula_count"], s["column_names"], s["external_links"]))
         q = wb["quarantine"]
         if q is not None:
             if q.get("not_extracted"):
